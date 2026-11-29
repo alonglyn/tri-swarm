@@ -30,7 +30,7 @@ enum Tier: String, Codable, CaseIterable, Identifiable, Sendable {
         case .mid:
             return "Gemini 4 Neon 主控 · Claude（4 Carbon 驱动）方案/前端 · GPT-6.2 Sol 后端与审查"
         case .low:
-            return "Gemini 4 Neon 主控 · DeepSeek V4.1 Flash (DSH) 负责方案、前端、后端与审查"
+            return "Gemini 4 Neon 主控 · Claude（4 Neon 驱动）方案/前端 · DeepSeek V4.1 Flash (DSH) 后端与审查"
         }
     }
 }
@@ -42,7 +42,7 @@ enum ModelBrand: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    // Always display "Claude" in max/mid; display "DeepSeek" for claude/gpt slots in low tier.
+    // Always display "Claude" across all tiers; display "DeepSeek" for GPT/Codex slot in low tier.
     var displayName: String {
         switch self {
         case .gemini: return "Gemini"
@@ -52,21 +52,14 @@ enum ModelBrand: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     func displayName(for tier: Tier) -> String {
-        if tier == .low && self != .gemini {
+        if tier == .low && self == .gpt {
             return "DeepSeek"
         }
         return displayName
     }
 
     func compactLabel(for tier: Tier) -> String {
-        if tier == .low {
-            switch self {
-            case .gemini: return "Gemini"
-            case .claude: return "DSH·方案"
-            case .gpt: return "DSH·开发"
-            }
-        }
-        return displayName
+        displayName(for: tier)
     }
 
     var defaultRole: String {

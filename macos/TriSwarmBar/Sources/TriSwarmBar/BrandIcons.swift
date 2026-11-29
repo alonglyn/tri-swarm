@@ -121,7 +121,7 @@ extension ModelBrand {
     }
 
     func accentColor(for tier: Tier) -> Color {
-        if tier == .low && self != .gemini {
+        if tier == .low && self == .gpt {
             return Color(red: 0.30, green: 0.42, blue: 1.0)
         }
         return accentColor
@@ -151,7 +151,7 @@ extension ModelBrand {
     }
 
     func gradient(for tier: Tier) -> LinearGradient {
-        if tier == .low && self != .gemini {
+        if tier == .low && self == .gpt {
             return LinearGradient(
                 colors: [Color(red: 0.30, green: 0.42, blue: 1.0), Color(red: 0.22, green: 0.74, blue: 0.97)],
                 startPoint: .topLeading,
@@ -170,7 +170,7 @@ struct BrandGlyphView: View {
 
     var body: some View {
         Group {
-            if tier == .low && brand != .gemini {
+            if tier == .low && brand == .gpt {
                 DeepSeekWaveShape()
                     .fill(isLit ? AnyShapeStyle(brand.gradient(for: tier)) : AnyShapeStyle(Color.white.opacity(0.45)))
             } else {

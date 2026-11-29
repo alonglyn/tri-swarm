@@ -45,7 +45,7 @@ def _extract_workspace_hint(payload: dict) -> str:
     return ""
 
 
-def _infer_and_bind_brand(payload: dict, st: dict) -> str:
+def _infer_and_bind_brand(payload: dict, st: dict, is_new_conv: bool = False) -> str:
     conv_id = str(payload.get("conversationId") or "")
     model_name = str(payload.get("modelName") or "")
     roster = st.setdefault("roster", {})
@@ -53,6 +53,20 @@ def _infer_and_bind_brand(payload: dict, st: dict) -> str:
     if conv_id:
         for meta in roster.values():
             if isinstance(meta, dict) and meta.get("conversationId") == conv_id and meta.get("brand"):
+                return meta["brand"]
+
+    # When a newly added worker conversation invokes for the first time (e.g. low-tier Claude role
+    # running on gemini-4-neon-high), match its exact model to the unbound roster entry first.
+    if conv_id and is_new_conv and model_name and model_name != "auto":
+        for meta in roster.values():
+            if (
+                isinstance(meta, dict)
+                and meta.get("active", True)
+                and not meta.get("conversationId")
+                and meta.get("model") == model_name
+                and meta.get("brand")
+            ):
+                meta["conversationId"] = conv_id
                 return meta["brand"]
 
     inferred = (
@@ -160,8 +174,9 @@ def _handle_pre_invocation(session_id: str, conv_id: str, payload: dict) -> None
     def _on_pre(st):
         if st.get("status") not in ACTIVE_STATUSES:
             return st
+        is_new_conv = bool(conv_id) and conv_id not in (st.get("conversationIds") or [])
+        brand = _infer_and_bind_brand(payload, st, is_new_conv=is_new_conv)
         bind_conversation_id(st, conv_id)
-        brand = _infer_and_bind_brand(payload, st)
         w = st["workers"][brand]
         w["state"] = "working"
         w["updatedAt"] = now_ts()
@@ -173,7 +188,8 @@ def _handle_stop(session_id: str, conv_id: str, payload: dict) -> None:
     def _on_stop(st):
         if st.get("status") == "idle":
             return st
-        brand = _infer_and_bind_brand(payload, st)
+        is_new_conv = bool(conv_id) and conv_id not in (st.get("conversationIds") or [])
+        brand = _infer_and_bind_brand(payload, st, is_new_conv=is_new_conv)
         w = st["workers"][brand]
         if w.get("state") == "working":
             w["state"] = "idle"

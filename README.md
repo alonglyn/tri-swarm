@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **最高档 (`max`，默认)** | `gemini-4-neon-high` | `claude-opus-5-5-high` (UI: `Claude`) | `gpt-6.2-astra` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI + AGY Claude 额度 |
 | **中档 (`mid`)** | `gemini-4-neon-high` | `gemini-4-carbon-high` (UI: `Claude`) | `gpt-6.2-sol` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI |
-| **最低档 (`low`)** | `gemini-4-neon-high` | `deepseek-v4.1-flash` (`DSH`) | `deepseek-v4.1-flash` (`DSH`) | `deepseek-v4.1-flash` (`DSH`) | 本机 DSH (`DeepSeek Harness`) |
+| **最低档 (`low`)** | `gemini-4-neon-high` | `gemini-4-neon-high` (UI: `Claude`) | `deepseek-v4.1-flash` (`DSH`) | `deepseek-v4.1-flash` (`DSH`) | 本机 DSH (`DeepSeek Harness`) |
 
 > 当处于最高档且 AGY 订阅中的 Claude 额度耗尽时，`/tri-swarm` 会暂停提示，由你手动切换至中档或最低档，不会擅自静默降级。
 
@@ -59,7 +59,7 @@ tri-swarm-state delete <id>     # 删除指定会话
   - `tri-swarm-state`：按会话隔离管理 `~/.tri-swarm/sessions/<id>.json` 工作流进度与状态
   - `codex-worker`：后端派活器（高/中档走 Codex `workspace-write`，最低档自动走 DSH `workspace-write`）
   - `codex-review`：两级严重度、两轮上限只读审查门禁（高/中档走 Codex，最低档自动走 DSH）
-  - `dsh-worker`：DSH (`DeepSeek Harness`) 独立调度器（最低档用于方案与前端角色）
+  - `dsh-worker`：DSH (`DeepSeek Harness`) 调度器（最低档底层后端/审查执行引擎）
 - `plugin/tri-swarm/`：AGY 插件包（含 `/tri-swarm` Skill 与按会话路由的生命周期遥测 Hooks）
 - `.agents/plugins.json`：在本仓库内打开 AGY 时自动发现 `plugin/tri-swarm`
 - `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板（支持多会话切换与三档显示）
@@ -100,7 +100,7 @@ tri-swarm-ctl tier set max   # 手动切换回最高档
 
 ### 4. macOS 顶栏插件（`TriSwarmBar`）
 
-- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方实时点亮当前工作的模型图标（高/中档显示 **Gemini / Claude / GPT**；最低档显示 **Gemini / DeepSeek 方案 / DeepSeek 开发**）；多会话时顶部显示 `‹ 1/2 ›` 切换胶囊。
+- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方实时点亮当前工作的模型图标（高/中档显示 **Gemini / Claude / GPT**；最低档显示 **Gemini / Claude / DeepSeek**）；多会话时顶部显示 `‹ 1/2 ›` 切换胶囊。
 - **展开完整面板**：点击菜单栏图标可查看所有活跃与近期会话列表、切换或钉住目标会话、查看 6 阶段明细、三模型卡片、最近动态、手动切换三档，也可点击「演示预览」直观体验多会话并发点亮效果。
 
 ### 5. 运行测试套件

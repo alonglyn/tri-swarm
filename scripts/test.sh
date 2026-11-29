@@ -62,7 +62,11 @@ assert res_low["requires_codex"] is False
 assert res_low["requires_dsh"] is True
 assert res_low["roles"]["coordinator"]["provider"] == "agy"
 assert res_low["roles"]["coordinator"]["model"] == "gemini-4-neon-high"
-for role in ("claude", "backend", "reviewer"):
+assert res_low["roles"]["claude"]["provider"] == "agy"
+assert res_low["roles"]["claude"]["model"] == "gemini-4-neon-high"
+assert res_low["roles"]["claude"]["ui_brand"] == "claude"
+assert res_low["roles"]["claude"]["display_name"] == "Claude"
+for role in ("backend", "reviewer"):
     assert res_low["roles"][role]["provider"] == "dsh"
     assert res_low["roles"][role]["model"] == "deepseek-v4.1-flash"
 
@@ -154,7 +158,7 @@ R_MID="$("$ROOT_DIR/bin/codex-review" --dry-run --round 2 --uncommitted "$TMP_DI
 
 "$ROOT_DIR/bin/tri-swarm-ctl" tier set low >/dev/null
 "$ROOT_DIR/bin/tri-swarm-ctl" preflight --json >/dev/null
-D_LOW="$("$ROOT_DIR/bin/dsh-worker" --dry-run --role claude --sandbox read-only --session sess-w "$TMP_DIR/ws_alpha" "plan architecture")"
+D_LOW="$("$ROOT_DIR/bin/dsh-worker" --dry-run --role backend --sandbox workspace-write --session sess-w "$TMP_DIR/ws_alpha" "impl backend")"
 W_LOW="$("$ROOT_DIR/bin/codex-worker" --dry-run --session sess-w "$TMP_DIR/ws_alpha" "impl backend via dsh")"
 R_LOW="$("$ROOT_DIR/bin/codex-review" --dry-run --session sess-w --round 1 --uncommitted "$TMP_DIR/ws_alpha")"
 
@@ -170,8 +174,8 @@ assert r_max["sandbox"] == "read-only"
 assert w_mid["model"] == "gpt-6.2-sol" and w_mid["reasoning_effort"] == "xhigh"
 assert r_mid["model"] == "gpt-6.2-sol" and r_mid["round"] == 2
 
-assert d_low["provider"] == "dsh" and d_low["model"] == "deepseek-v4.1-flash" and d_low["sandbox"] == "read-only"
-assert d_low["ui_brand"] == "claude" and d_low["session_id"] == "sess-w"
+assert d_low["provider"] == "dsh" and d_low["model"] == "deepseek-v4.1-flash" and d_low["sandbox"] == "workspace-write"
+assert d_low["ui_brand"] == "gpt" and d_low["session_id"] == "sess-w"
 assert w_low["provider"] == "dsh" and w_low["model"] == "deepseek-v4.1-flash" and w_low["sandbox"] == "workspace-write"
 assert r_low["provider"] == "dsh" and r_low["model"] == "deepseek-v4.1-flash" and r_low["sandbox"] == "read-only"
 print("OK: max/mid Codex & low DSH routing verified")
@@ -213,6 +217,28 @@ assert sa["workers"]["claude"]["state"] == "idle", sa["workers"]
 assert sb["workers"]["claude"]["state"] == "working", sb["workers"]
 assert sb["workers"]["gemini"]["state"] == "working", sb["workers"]
 print("OK: per-conversation telemetry hook routing verified")
+PY
+
+# Verify low-tier Claude role running gemini-4-neon-high routes to "claude" without affecting coordinator
+mkdir -p "$TMP_DIR/ws_low"
+"$ROOT_DIR/bin/tri-swarm-state" start --session hook-low --title "HookLow" --tier low --workspace "$TMP_DIR/ws_low" --conversation "conv-low-main" >/dev/null
+python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
+{"hookEventName":"PostToolUse","conversationId":"conv-low-main","cwd":"$TMP_DIR/ws_low","toolCall":{"name":"swarm","args":{"action":"add","name":"claude-architect","model":"gemini-4-neon-high"}}}
+JSON
+python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
+{"hookEventName":"PreInvocation","conversationId":"conv-low-claude","cwd":"$TMP_DIR/ws_low","modelName":"gemini-4-neon-high"}
+JSON
+python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
+{"hookEventName":"Stop","conversationId":"conv-low-main","cwd":"$TMP_DIR/ws_low","modelName":"gemini-4-neon-high"}
+JSON
+python3 - <<'PY' "$ROOT_DIR"
+import json, os, subprocess, sys
+root = sys.argv[1]
+cli = os.path.join(root, "bin", "tri-swarm-state")
+sl = json.loads(subprocess.check_output([cli, "show", "--session", "hook-low"], text=True))
+assert sl["workers"]["gemini"]["state"] == "idle", sl["workers"]
+assert sl["workers"]["claude"]["state"] == "working", sl["workers"]
+print("OK: low-tier Neon Claude-role hook binding verified")
 PY
 
 echo "=== [7/8] Testing ambiguous same-workspace hook safety ==="

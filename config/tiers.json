@@ -77,7 +77,7 @@
     "low": {
       "label": "最低档",
       "short_label": "LOW",
-      "description": "Gemini 4 Neon 主控，所有方案、前端、后端与代码审查节点均由 DSH (DeepSeek V4.1 Flash) 执行",
+      "description": "Gemini 4 Neon 主控，Claude 角色由 4 Neon 驱动（前端展示仍为 Claude），后端主力与代码审查由 DSH (DeepSeek V4.1 Flash) 执行",
       "requires_claude_quota": false,
       "requires_codex": false,
       "requires_dsh": true,
@@ -89,10 +89,10 @@
           "display_name": "Gemini 4 Neon"
         },
         "claude": {
-          "provider": "dsh",
-          "model": "deepseek-v4.1-flash",
+          "provider": "agy",
+          "model": "gemini-4-neon-high",
           "ui_brand": "claude",
-          "display_name": "DeepSeek V4.1 Flash"
+          "display_name": "Claude"
         },
         "backend": {
           "provider": "dsh",

@@ -2,11 +2,13 @@
   "name": "tri-swarm",
   "displayName": "TriSwarm",
   "version": "0.1.0",
-  "description": "Three-model collaborative AGY Swarm workflow (Gemini coordinator, Claude proposal & frontend, Codex GPT backend & code review) with fixed Max/Mid tiers and macOS HUD telemetry.",
+  "description": "Three-model collaborative AGY Swarm workflow (Gemini coordinator, Claude proposal & frontend, Codex GPT backend & code review) with fixed Max/Mid/Low tiers and macOS HUD telemetry.",
+  "homepage": "https://github.com/alonglyn/tri-swarm",
+  "repository": "https://github.com/alonglyn/tri-swarm",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "用 /tri-swarm 规划并开发一个带前后端的新功能模块",
     "用 /tri-swarm 重构现有模块并完成双轮代码审查",
-    "检查 TriSwarm 当前档位、Codex 依赖与额度状态"
+    "检查 TriSwarm 当前档位、Codex/DSH 依赖与额度状态"
   ]
 }

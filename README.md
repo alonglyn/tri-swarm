@@ -108,3 +108,9 @@ tri-swarm-ctl tier set max   # 手动切换回最高档
 ```bash
 bash scripts/test.sh
 ```
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 alonglyn

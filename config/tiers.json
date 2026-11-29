@@ -8,6 +8,7 @@
       "description": "Gemini 4 Neon 主控，Claude Opus 5.5 独立方案与前端，GPT-6.2 Astra (xhigh) 后端主力，GPT-6.2 Sol (xhigh) 代码审查",
       "requires_claude_quota": true,
       "requires_codex": true,
+      "requires_dsh": false,
       "roles": {
         "coordinator": {
           "provider": "agy",
@@ -43,6 +44,7 @@
       "description": "Gemini 4 Neon 主控，Claude 角色由 4 Carbon 驱动（前端展示仍为 Claude），GPT-6.2 Sol (xhigh) 负责后端主力与代码审查",
       "requires_claude_quota": false,
       "requires_codex": true,
+      "requires_dsh": false,
       "roles": {
         "coordinator": {
           "provider": "agy",
@@ -69,6 +71,40 @@
           "reasoning_effort": "xhigh",
           "ui_brand": "gpt",
           "display_name": "GPT-6.2 Sol (xhigh)"
+        }
+      }
+    },
+    "low": {
+      "label": "最低档",
+      "short_label": "LOW",
+      "description": "Gemini 4 Neon 主控，所有方案、前端、后端与代码审查节点均由 DSH (DeepSeek V4.1 Flash) 执行",
+      "requires_claude_quota": false,
+      "requires_codex": false,
+      "requires_dsh": true,
+      "roles": {
+        "coordinator": {
+          "provider": "agy",
+          "model": "gemini-4-neon-high",
+          "ui_brand": "gemini",
+          "display_name": "Gemini 4 Neon"
+        },
+        "claude": {
+          "provider": "dsh",
+          "model": "deepseek-v4.1-flash",
+          "ui_brand": "claude",
+          "display_name": "DeepSeek V4.1 Flash"
+        },
+        "backend": {
+          "provider": "dsh",
+          "model": "deepseek-v4.1-flash",
+          "ui_brand": "gpt",
+          "display_name": "DeepSeek V4.1 Flash"
+        },
+        "reviewer": {
+          "provider": "dsh",
+          "model": "deepseek-v4.1-flash",
+          "ui_brand": "gpt",
+          "display_name": "DeepSeek V4.1 Flash"
         }
       }
     }

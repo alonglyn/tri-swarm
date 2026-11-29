@@ -7,7 +7,7 @@ if [ "${1:-}" = "--purge" ]; then
 fi
 
 rm -f "$HOME/.gemini/config/plugins/tri-swarm"
-for cmd in tri-swarm-ctl tri-swarm-state codex-worker codex-review; do
+for cmd in tri-swarm-ctl tri-swarm-state codex-worker codex-review dsh-worker; do
   rm -f "$HOME/.local/bin/$cmd"
 done
 

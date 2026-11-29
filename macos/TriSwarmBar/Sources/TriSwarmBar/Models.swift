@@ -3,6 +3,7 @@ import Foundation
 enum Tier: String, Codable, CaseIterable, Identifiable, Sendable {
     case max
     case mid
+    case low
 
     var id: String { rawValue }
 
@@ -10,6 +11,7 @@ enum Tier: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .max: return "最高档"
         case .mid: return "中档"
+        case .low: return "最低档"
         }
     }
 
@@ -17,6 +19,7 @@ enum Tier: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .max: return "MAX"
         case .mid: return "MID"
+        case .low: return "LOW"
         }
     }
 
@@ -26,6 +29,8 @@ enum Tier: String, Codable, CaseIterable, Identifiable, Sendable {
             return "Gemini 4 Neon 主控 · Claude Opus 5.5 方案/前端 · GPT-6.2 Astra 后端 · GPT-6.2 Sol 审查"
         case .mid:
             return "Gemini 4 Neon 主控 · Claude（4 Carbon 驱动）方案/前端 · GPT-6.2 Sol 后端与审查"
+        case .low:
+            return "Gemini 4 Neon 主控 · DeepSeek V4.1 Flash (DSH) 负责方案、前端、后端与审查"
         }
     }
 }
@@ -37,13 +42,31 @@ enum ModelBrand: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    // Always display "Claude" in UI even when Mid tier runs 4 Carbon underneath.
+    // Always display "Claude" in max/mid; display "DeepSeek" for claude/gpt slots in low tier.
     var displayName: String {
         switch self {
         case .gemini: return "Gemini"
         case .claude: return "Claude"
         case .gpt: return "GPT"
         }
+    }
+
+    func displayName(for tier: Tier) -> String {
+        if tier == .low && self != .gemini {
+            return "DeepSeek"
+        }
+        return displayName
+    }
+
+    func compactLabel(for tier: Tier) -> String {
+        if tier == .low {
+            switch self {
+            case .gemini: return "Gemini"
+            case .claude: return "DSH·方案"
+            case .gpt: return "DSH·开发"
+            }
+        }
+        return displayName
     }
 
     var defaultRole: String {
@@ -179,13 +202,17 @@ struct SwarmEvent: Codable, Equatable, Identifiable, Sendable {
 struct UserConfig: Codable, Equatable, Sendable {
     var activeTier: Tier
     var codexBin: String
+    var dshBin: String?
+    var dshProvider: String?
 
     enum CodingKeys: String, CodingKey {
         case activeTier = "active_tier"
         case codexBin = "codex_bin"
+        case dshBin = "dsh_bin"
+        case dshProvider = "dsh_provider"
     }
 
-    static let `default` = UserConfig(activeTier: .max, codexBin: "")
+    static let `default` = UserConfig(activeTier: .max, codexBin: "", dshBin: "", dshProvider: "")
 }
 
 struct SwarmState: Codable, Equatable, Identifiable, Sendable {

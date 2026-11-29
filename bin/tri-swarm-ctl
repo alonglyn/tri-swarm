@@ -11,8 +11,11 @@ from tri_swarm_common import (
     VALID_TIERS,
     codex_auth_exists,
     discover_codex_binary,
+    discover_dsh_binary,
+    dsh_auth_exists,
     list_sessions,
     load_user_config,
+    resolve_dsh_provider,
     resolve_tier_config,
     save_user_config,
     sessions_dir_path,
@@ -24,6 +27,7 @@ def cmd_show(as_json: bool) -> int:
     cfg = load_user_config()
     resolved = resolve_tier_config(cfg["active_tier"])
     codex_bin = discover_codex_binary()
+    dsh_bin = discover_dsh_binary()
     all_sessions = list_sessions(active_only=False)
     active_sessions = list_sessions(active_only=True)
     payload = {
@@ -32,6 +36,7 @@ def cmd_show(as_json: bool) -> int:
         "short_label": resolved["short_label"],
         "requires_claude_quota": resolved["requires_claude_quota"],
         "requires_codex": resolved["requires_codex"],
+        "requires_dsh": resolved.get("requires_dsh", False),
         "config_path": str(user_config_path()),
         "sessions_dir": str(sessions_dir_path()),
         "session_count": len(all_sessions),
@@ -39,6 +44,10 @@ def cmd_show(as_json: bool) -> int:
         "codex_bin": codex_bin,
         "codex_available": codex_bin is not None,
         "codex_auth_present": codex_auth_exists(),
+        "dsh_bin": dsh_bin,
+        "dsh_available": dsh_bin is not None,
+        "dsh_provider": resolve_dsh_provider(),
+        "dsh_auth_present": dsh_auth_exists(),
         "roles": resolved["roles"],
     }
     if as_json:
@@ -49,7 +58,9 @@ def cmd_show(as_json: bool) -> int:
         print(f"Sessions Dir: {payload['sessions_dir']} (active={payload['active_session_count']}, total={payload['session_count']})")
         print(f"Codex CLI   : {codex_bin or 'NOT FOUND'}")
         print(f"Codex Auth  : {'OK' if payload['codex_auth_present'] else 'MISSING (~/.codex/auth.json)'}")
-        print(f"Claude Quota: {'Required (AGY)' if payload['requires_claude_quota'] else 'Not required (Mid tier uses Carbon)'}")
+        print(f"DSH CLI     : {dsh_bin or 'NOT FOUND'} (provider={payload['dsh_provider']})")
+        print(f"DSH Auth    : {'OK' if payload['dsh_auth_present'] else 'MISSING (~/.dsh/.credentials.yaml)'}")
+        print(f"Claude Quota: {'Required (AGY)' if payload['requires_claude_quota'] else 'Not required'}")
         print("Roles:")
         for role_name, spec in payload["roles"].items():
             effort = f" reasoning={spec['reasoning_effort']}" if spec.get("reasoning_effort") else ""
@@ -105,28 +116,54 @@ def cmd_codex_bin() -> int:
     return 0
 
 
+def cmd_dsh_bin() -> int:
+    dsh_bin = discover_dsh_binary()
+    if not dsh_bin:
+        print("Error: dsh binary not found.", file=sys.stderr)
+        return 1
+    print(dsh_bin)
+    return 0
+
+
 def cmd_preflight(as_json: bool) -> int:
     resolved = resolve_tier_config()
+    requires_codex = bool(resolved.get("requires_codex", False))
+    requires_dsh = bool(resolved.get("requires_dsh", False))
     codex_bin = discover_codex_binary()
-    auth_ok = codex_auth_exists()
+    dsh_bin = discover_dsh_binary()
+    codex_auth_ok = codex_auth_exists()
+    dsh_auth_ok = dsh_auth_exists()
     errors = []
     warnings = []
 
-    if not codex_bin:
-        errors.append(
-            "Codex CLI binary not found. Install ChatGPT/Codex CLI or set TRI_SWARM_CODEX_BIN / codex_bin in ~/.config/tri-swarm/config.json."
-        )
-    if not auth_ok:
-        warnings.append("Codex auth (~/.codex/auth.json) was not detected; codex exec may fail if not logged in.")
+    if requires_codex:
+        if not codex_bin:
+            errors.append(
+                "Codex CLI binary not found. Install ChatGPT/Codex CLI or set TRI_SWARM_CODEX_BIN / codex_bin in ~/.config/tri-swarm/config.json."
+            )
+        if not codex_auth_ok:
+            warnings.append("Codex auth (~/.codex/auth.json) was not detected; codex exec may fail if not logged in.")
+
+    if requires_dsh:
+        if not dsh_bin:
+            errors.append(
+                "DSH CLI binary not found. Install DeepSeek Harness.app or set TRI_SWARM_DSH_BIN / dsh_bin in ~/.config/tri-swarm/config.json."
+            )
+        if not dsh_auth_ok:
+            warnings.append("DSH credentials (~/.dsh/.credentials.yaml or DEEPSEEK_API_KEY) were not detected.")
 
     result = {
         "ok": len(errors) == 0,
         "tier": resolved["tier"],
         "label": resolved["label"],
         "requires_claude_quota": resolved["requires_claude_quota"],
-        "requires_codex": resolved["requires_codex"],
+        "requires_codex": requires_codex,
+        "requires_dsh": requires_dsh,
         "codex_bin": codex_bin,
-        "codex_auth_present": auth_ok,
+        "codex_auth_present": codex_auth_ok,
+        "dsh_bin": dsh_bin,
+        "dsh_provider": resolve_dsh_provider(),
+        "dsh_auth_present": dsh_auth_ok,
         "roles": resolved["roles"],
         "errors": errors,
         "warnings": warnings,
@@ -135,7 +172,10 @@ def cmd_preflight(as_json: bool) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"Preflight [{'PASS' if result['ok'] else 'FAIL'}] tier={result['tier']} ({result['label']})")
-        print(f"  codex_bin: {codex_bin or 'MISSING'}")
+        if requires_codex:
+            print(f"  codex_bin: {codex_bin or 'MISSING'}")
+        if requires_dsh:
+            print(f"  dsh_bin: {dsh_bin or 'MISSING'} (provider={result['dsh_provider']})")
         print(f"  requires_claude_quota: {result['requires_claude_quota']}")
         for w in warnings:
             print(f"  WARNING: {w}")
@@ -152,19 +192,20 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help="Show active tier and resolved model configuration")
         p.add_argument("--json", action="store_true", help="Output JSON")
 
-    tier_p = sub.add_parser("tier", help="Get or set the active fixed tier (max | mid)")
+    tier_p = sub.add_parser("tier", help="Get or set the active fixed tier (max | mid | low)")
     tier_sub = tier_p.add_subparsers(dest="tier_cmd", required=True)
     tier_sub.add_parser("get", help="Print active tier")
-    tier_set = tier_sub.add_parser("set", help="Set active tier (max or mid)")
-    tier_set.add_argument("value", help="Target tier: max or mid")
+    tier_set = tier_sub.add_parser("set", help="Set active tier (max, mid, or low)")
+    tier_set.add_argument("value", help="Target tier: max, mid, or low")
 
     res_p = sub.add_parser("resolve", help="Resolve active tier role configuration")
     res_p.add_argument("role", nargs="?", help="Optional role: coordinator, claude, backend, reviewer")
     res_p.add_argument("--json", action="store_true", help="Output JSON")
 
     sub.add_parser("codex-bin", help="Print discovered Codex CLI binary path")
+    sub.add_parser("dsh-bin", help="Print discovered DSH CLI binary path")
 
-    pre_p = sub.add_parser("preflight", help="Check Codex dependency and tier quota requirements")
+    pre_p = sub.add_parser("preflight", help="Check Codex/DSH dependency and tier quota requirements")
     pre_p.add_argument("--json", action="store_true", help="Output JSON")
 
     return parser
@@ -185,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_resolve(args.role, args.json)
     if args.command == "codex-bin":
         return cmd_codex_bin()
+    if args.command == "dsh-bin":
+        return cmd_dsh_bin()
     if args.command == "preflight":
         return cmd_preflight(args.json)
     return 2

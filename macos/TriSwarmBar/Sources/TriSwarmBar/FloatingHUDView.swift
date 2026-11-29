@@ -18,6 +18,18 @@ struct FloatingHUDView: View {
         return session.title.isEmpty ? "TriSwarm" : session.title
     }
 
+    private var effectiveTier: Tier {
+        session.status == .idle ? store.activeTier : session.tier
+    }
+
+    private var tierBadgeColor: Color {
+        switch effectiveTier {
+        case .max: return Color(red: 0.99, green: 0.78, blue: 0.36)
+        case .mid: return Color(red: 0.45, green: 0.80, blue: 1.0)
+        case .low: return Color(red: 0.48, green: 0.62, blue: 1.0)
+        }
+    }
+
     private var statusDotColor: Color {
         switch session.status {
         case .idle: return Color.white.opacity(0.35)
@@ -79,13 +91,9 @@ struct FloatingHUDView: View {
                     .help("切换会话（当前共 \(store.sessions.count) 个会话，\(store.activeSessionCount) 个协同中）")
                 }
 
-                Text(session.status == .idle ? store.activeTier.shortLabel : session.tier.shortLabel)
+                Text(effectiveTier.shortLabel)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(
-                        (session.status == .idle ? store.activeTier : session.tier) == .max
-                            ? Color(red: 0.99, green: 0.78, blue: 0.36)
-                            : Color(red: 0.45, green: 0.80, blue: 1.0)
-                    )
+                    .foregroundStyle(tierBadgeColor)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.white.opacity(0.10)))
@@ -142,12 +150,13 @@ struct FloatingHUDView: View {
             }
             .padding(.horizontal, 2)
 
-            // Bottom strip: 3 model icons (Gemini / Claude / GPT)
+            // Bottom strip: 3 model icons (Gemini / Claude|DSH / GPT|DSH)
             HStack(spacing: 7) {
                 ForEach(ModelBrand.allCases) { brand in
                     CompactModelPill(
                         brand: brand,
                         activity: session.workerInfo(for: brand).state,
+                        tier: effectiveTier,
                         compactPulse: pulse
                     )
                 }

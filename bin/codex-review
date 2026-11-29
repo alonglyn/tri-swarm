@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-tier read-only Codex code review gate reading fixed-tier config per session."""
+"""Two-tier read-only code review gate routing to Codex or DSH based on fixed-tier config."""
 
 from __future__ import annotations
 
@@ -12,13 +12,17 @@ from pathlib import Path
 
 from tri_swarm_common import (
     append_event,
+    build_dsh_command,
     discover_codex_binary,
+    discover_dsh_binary,
     mutate_session,
     new_session_id,
     normalize_workspace,
     now_ts,
+    resolve_dsh_provider,
     resolve_session_id,
     resolve_tier_config,
+    run_dsh_headless,
 )
 
 MAX_REVIEW_ROUNDS = 2
@@ -61,6 +65,7 @@ def _update_review_state(
     working: bool,
     round_num: int,
     pid: int | None,
+    worker_name: str,
     stage_status: str | None = None,
     detail: str | None = None,
     event_msg: str | None = None,
@@ -71,7 +76,7 @@ def _update_review_state(
         w["state"] = "working" if working else "idle"
         w["role"] = "代码审查"
         w["task"] = f"第 {round_num}/{MAX_REVIEW_ROUNDS} 轮代码审查" if working else ""
-        w["workerName"] = "codex-review"
+        w["workerName"] = worker_name
         w["pid"] = pid if working else None
         w["updatedAt"] = ts
 
@@ -101,10 +106,62 @@ def _update_review_state(
         pass
 
 
+def _finalize_review(
+    session_id: str,
+    workdir: Path,
+    round_num: int,
+    worker_name: str,
+    exit_code: int,
+    report: str,
+) -> int:
+    upper = report.upper()
+    verdict_block = "VERDICT: BLOCK" in upper
+    verdict_pass = ("VERDICT: PASS" in upper) and not verdict_block
+
+    if exit_code == 0 and verdict_pass:
+        _update_review_state(
+            session_id=session_id,
+            workdir=workdir,
+            working=False,
+            round_num=round_num,
+            pid=None,
+            worker_name=worker_name,
+            stage_status="done",
+            detail=f"第 {round_num} 轮审查通过",
+            event_msg=f"代码审查通过（第 {round_num}/{MAX_REVIEW_ROUNDS} 轮）",
+        )
+        return 0
+    if verdict_block:
+        _update_review_state(
+            session_id=session_id,
+            workdir=workdir,
+            working=False,
+            round_num=round_num,
+            pid=None,
+            worker_name=worker_name,
+            stage_status="blocked",
+            detail=f"第 {round_num}/{MAX_REVIEW_ROUNDS} 轮发现阻断项",
+            event_msg=f"代码审查退回（第 {round_num}/{MAX_REVIEW_ROUNDS} 轮）",
+        )
+        return 4 if exit_code == 0 else exit_code
+
+    _update_review_state(
+        session_id=session_id,
+        workdir=workdir,
+        working=False,
+        round_num=round_num,
+        pid=None,
+        worker_name=worker_name,
+        detail=f"审查异常退出 (code={exit_code})",
+        event_msg=f"代码审查异常退出 (code={exit_code})",
+    )
+    return exit_code
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="codex-review",
-        description="Run Codex read-only review gate (max 2 rounds, two-tier severity)",
+        description="Run read-only review gate (max 2 rounds, two-tier severity) via Codex or DSH",
     )
     parser.add_argument("--round", dest="round_num", type=int, default=1, help="Review round (1 or 2)")
     parser.add_argument("--session", dest="swarm_session", help="Target TriSwarm session ID")
@@ -144,9 +201,66 @@ def main(argv: list[str] | None = None) -> int:
 
     tier_cfg = resolve_tier_config()
     role_spec = tier_cfg["roles"]["reviewer"]
+    provider = role_spec.get("provider", "codex")
     model = role_spec["model"]
-    effort = role_spec.get("reasoning_effort", "xhigh")
+    prompt = build_review_prompt(args.base_branch, args.uncommitted, args.extra, args.round_num)
 
+    if provider == "dsh":
+        dsh_bin = discover_dsh_binary()
+        if not dsh_bin:
+            print(
+                "Error: DSH CLI binary not found. Install DeepSeek Harness.app or set TRI_SWARM_DSH_BIN.",
+                file=sys.stderr,
+            )
+            return 1
+        dsh_provider = resolve_dsh_provider()
+        if args.dry_run:
+            cmd = build_dsh_command(
+                dsh_bin=dsh_bin,
+                patch_path=Path("<ephemeral-patch.yml>"),
+                sandbox_mode="read-only",
+                prompt=prompt,
+            )
+            payload = {
+                "tier": tier_cfg["tier"],
+                "role": "reviewer",
+                "provider": "dsh",
+                "session_id": resolved_sid,
+                "round": args.round_num,
+                "max_rounds": MAX_REVIEW_ROUNDS,
+                "dsh_bin": dsh_bin,
+                "dsh_provider": dsh_provider,
+                "model": model,
+                "sandbox": "read-only",
+                "workdir": str(workdir),
+                "cmd": cmd,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        active_sid = resolved_sid or new_session_id()
+        exit_code, report = run_dsh_headless(
+            dsh_bin=dsh_bin,
+            provider=dsh_provider,
+            model=model,
+            sandbox_mode="read-only",
+            workdir=workdir,
+            prompt=prompt,
+            on_start=lambda pid: _update_review_state(
+                session_id=active_sid,
+                workdir=workdir,
+                working=True,
+                round_num=args.round_num,
+                pid=pid,
+                worker_name="dsh-review",
+                detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查中 ({model})",
+                event_msg=f"DSH ({model}) 开始第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查",
+            ),
+        )
+        return _finalize_review(active_sid, workdir, args.round_num, "dsh-review", exit_code, report)
+
+    # Default Codex reviewer provider
+    effort = role_spec.get("reasoning_effort", "xhigh")
     codex_bin = discover_codex_binary()
     if not codex_bin:
         print(
@@ -155,7 +269,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    prompt = build_review_prompt(args.base_branch, args.uncommitted, args.extra, args.round_num)
     with tempfile.NamedTemporaryFile(prefix="codex-review-out-", suffix=".txt", delete=False) as tf:
         last_msg_path = Path(tf.name)
 
@@ -180,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "tier": tier_cfg["tier"],
             "role": "reviewer",
+            "provider": "codex",
             "session_id": resolved_sid,
             "round": args.round_num,
             "max_rounds": MAX_REVIEW_ROUNDS,
@@ -196,8 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     active_sid = resolved_sid or new_session_id()
     proc: subprocess.Popen[str] | None = None
     exit_code = 1
-    verdict_pass = False
-    verdict_block = False
+    report = ""
     try:
         proc = subprocess.Popen(
             cmd,
@@ -212,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             working=True,
             round_num=args.round_num,
             pid=proc.pid,
+            worker_name="codex-review",
             detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查中 ({model})",
             event_msg=f"GPT ({model} {effort}) 开始第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查",
         )
@@ -222,53 +336,15 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
 
         exit_code = proc.wait()
-        report = ""
         if last_msg_path.is_file():
             report = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
             if report:
                 print("\n--- CODEX REVIEW VERDICT ---")
                 print(report)
-
-        upper = report.upper()
-        verdict_block = "VERDICT: BLOCK" in upper
-        verdict_pass = ("VERDICT: PASS" in upper) and not verdict_block
-        if exit_code == 0 and verdict_block:
-            return 4
-        return exit_code
     finally:
         last_msg_path.unlink(missing_ok=True)
-        if exit_code == 0 and verdict_pass:
-            _update_review_state(
-                session_id=active_sid,
-                workdir=workdir,
-                working=False,
-                round_num=args.round_num,
-                pid=None,
-                stage_status="done",
-                detail=f"第 {args.round_num} 轮审查通过",
-                event_msg=f"代码审查通过（第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮）",
-            )
-        elif verdict_block:
-            _update_review_state(
-                session_id=active_sid,
-                workdir=workdir,
-                working=False,
-                round_num=args.round_num,
-                pid=None,
-                stage_status="blocked",
-                detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮发现阻断项",
-                event_msg=f"代码审查退回（第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮）",
-            )
-        else:
-            _update_review_state(
-                session_id=active_sid,
-                workdir=workdir,
-                working=False,
-                round_num=args.round_num,
-                pid=None,
-                detail=f"审查异常退出 (code={exit_code})",
-                event_msg=f"代码审查异常退出 (code={exit_code})",
-            )
+
+    return _finalize_review(active_sid, workdir, args.round_num, "codex-review", exit_code, report)
 
 
 if __name__ == "__main__":

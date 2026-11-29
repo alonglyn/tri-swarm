@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 STAGE_ORDER = ("intake", "plan", "design", "dev", "review", "verify")
-VALID_TIERS = ("max", "mid")
+VALID_TIERS = ("max", "mid", "low")
 VALID_BRANDS = ("gemini", "claude", "gpt")
 VALID_WORKER_STATES = ("idle", "working", "waiting")
 VALID_STAGE_STATES = ("pending", "active", "done", "blocked")
@@ -27,6 +27,9 @@ DEFAULT_CODEX_CANDIDATES = (
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
 )
+DEFAULT_DSH_CANDIDATES = (
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+)
 
 
 def repo_root() -> Path:
@@ -35,7 +38,7 @@ def repo_root() -> Path:
 
 
 def tiers_file_path() -> Path:
-    """Return the path to the fixed two-tier configuration JSON."""
+    """Return the path to the fixed three-tier configuration JSON."""
     env_path = os.environ.get("TRI_SWARM_TIERS_FILE")
     if env_path:
         return Path(env_path).expanduser().resolve()
@@ -112,7 +115,7 @@ def atomic_write_json(path: Path, data: Any) -> None:
 
 
 def load_tiers_registry() -> Dict[str, Any]:
-    """Load the fixed two-tier registry from config/tiers.json."""
+    """Load the fixed tier registry from config/tiers.json."""
     path = tiers_file_path()
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
@@ -123,15 +126,21 @@ def load_user_config() -> Dict[str, Any]:
     registry = load_tiers_registry()
     default_tier = registry.get("default_tier", "max")
     cfg_path = user_config_path()
+    empty = {
+        "active_tier": default_tier,
+        "codex_bin": "",
+        "dsh_bin": "",
+        "dsh_provider": "",
+    }
     if not cfg_path.exists():
-        return {"active_tier": default_tier, "codex_bin": ""}
+        return empty
     try:
         with open(cfg_path, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
         if not isinstance(raw, dict):
-            return {"active_tier": default_tier, "codex_bin": ""}
+            return empty
     except Exception:
-        return {"active_tier": default_tier, "codex_bin": ""}
+        return empty
 
     tier = raw.get("active_tier", default_tier)
     if tier not in VALID_TIERS:
@@ -139,6 +148,8 @@ def load_user_config() -> Dict[str, Any]:
     return {
         "active_tier": tier,
         "codex_bin": str(raw.get("codex_bin") or ""),
+        "dsh_bin": str(raw.get("dsh_bin") or ""),
+        "dsh_provider": str(raw.get("dsh_provider") or ""),
     }
 
 
@@ -150,6 +161,8 @@ def save_user_config(active_tier: str, codex_bin: Optional[str] = None) -> Dict[
     new_cfg = {
         "active_tier": active_tier,
         "codex_bin": current["codex_bin"] if codex_bin is None else codex_bin,
+        "dsh_bin": current.get("dsh_bin", ""),
+        "dsh_provider": current.get("dsh_provider", ""),
     }
     atomic_write_json(user_config_path(), new_cfg)
     return new_cfg
@@ -166,22 +179,21 @@ def resolve_tier_config(tier: Optional[str] = None) -> Dict[str, Any]:
     return tier_spec
 
 
-def discover_codex_binary() -> Optional[str]:
-    """Locate an executable Codex CLI binary using priority lookup."""
+def _discover_binary(env_var: str, cfg_key: str, cmd_name: str, defaults: tuple[str, ...]) -> Optional[str]:
     candidates = []
-    env_bin = os.environ.get("TRI_SWARM_CODEX_BIN", "").strip()
+    env_bin = os.environ.get(env_var, "").strip()
     if env_bin:
         candidates.append(env_bin)
 
-    cfg_bin = load_user_config().get("codex_bin", "").strip()
+    cfg_bin = load_user_config().get(cfg_key, "").strip()
     if cfg_bin:
         candidates.append(cfg_bin)
 
-    which_bin = shutil.which("codex")
+    which_bin = shutil.which(cmd_name)
     if which_bin:
         candidates.append(which_bin)
 
-    candidates.extend(DEFAULT_CODEX_CANDIDATES)
+    candidates.extend(defaults)
 
     for candidate in candidates:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
@@ -189,10 +201,123 @@ def discover_codex_binary() -> Optional[str]:
     return None
 
 
+def discover_codex_binary() -> Optional[str]:
+    """Locate an executable Codex CLI binary using priority lookup."""
+    return _discover_binary("TRI_SWARM_CODEX_BIN", "codex_bin", "codex", DEFAULT_CODEX_CANDIDATES)
+
+
+def discover_dsh_binary() -> Optional[str]:
+    """Locate an executable DSH (DeepSeek Harness) CLI binary using priority lookup."""
+    return _discover_binary("TRI_SWARM_DSH_BIN", "dsh_bin", "dsh", DEFAULT_DSH_CANDIDATES)
+
+
+def resolve_dsh_provider() -> str:
+    """Resolve the DSH LLM provider name (defaults to deepseek-official)."""
+    env_prov = os.environ.get("TRI_SWARM_DSH_PROVIDER", "").strip()
+    if env_prov:
+        return env_prov
+    cfg_prov = load_user_config().get("dsh_provider", "").strip()
+    if cfg_prov:
+        return cfg_prov
+    return "deepseek-official"
+
+
 def codex_auth_exists() -> bool:
     """Check whether Codex CLI authentication credentials exist locally."""
     codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
     return (codex_home / "auth.json").is_file()
+
+
+def dsh_auth_exists() -> bool:
+    """Check whether DSH credentials or DEEPSEEK_API_KEY exist locally."""
+    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+        return True
+    dsh_home = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh")))
+    return (dsh_home / ".credentials.yaml").is_file()
+
+
+def write_dsh_model_patch(patch_path: Path, provider: str, model: str) -> None:
+    """Write a temporary DSH Cordis patch YAML overriding agent-default-model."""
+    content = (
+        "- id: agent-default-model\n"
+        '  name: "@deepseek-ai/dsh-agent-default-model"\n'
+        "  config:\n"
+        f"    provider: {json.dumps(provider)}\n"
+        f"    model: {json.dumps(model)}\n"
+    )
+    patch_path.write_text(content, encoding="utf-8")
+
+
+def build_dsh_command(
+    dsh_bin: str,
+    patch_path: Path,
+    sandbox_mode: str,
+    prompt: str,
+    resume_session: Optional[str] = None,
+) -> List[str]:
+    """Build a non-interactive DSH headless CLI command."""
+    cmd = [
+        dsh_bin,
+        "--profile",
+        "headless",
+        "--patch",
+        str(patch_path),
+        "--permission-mode",
+        sandbox_mode,
+        "--approval-policy",
+        "never",
+    ]
+    if resume_session:
+        cmd.extend(["--session-id", resume_session])
+    cmd.append(prompt)
+    return cmd
+
+
+def run_dsh_headless(
+    dsh_bin: str,
+    provider: str,
+    model: str,
+    sandbox_mode: str,
+    workdir: Path,
+    prompt: str,
+    resume_session: Optional[str] = None,
+    on_start: Optional[Callable[[int], None]] = None,
+) -> tuple[int, str]:
+    """Execute a DSH headless command with an ephemeral model patch YAML."""
+    import subprocess
+    import sys
+
+    fd, tmp_name = tempfile.mkstemp(prefix="tri-dsh-patch-", suffix=".yml")
+    os.close(fd)
+    patch_path = Path(tmp_name)
+    output_lines: List[str] = []
+    try:
+        write_dsh_model_patch(patch_path, provider, model)
+        cmd = build_dsh_command(
+            dsh_bin=dsh_bin,
+            patch_path=patch_path,
+            sandbox_mode=sandbox_mode,
+            prompt=prompt,
+            resume_session=resume_session,
+        )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if on_start is not None:
+            on_start(proc.pid)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            output_lines.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        code = proc.wait()
+        return code, "".join(output_lines)
+    finally:
+        patch_path.unlink(missing_ok=True)
 
 
 def now_ts() -> float:

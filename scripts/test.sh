@@ -10,7 +10,7 @@ export TRI_SWARM_STATE_DIR="$TMP_DIR/state"
 
 mkdir -p "$TMP_DIR/ws_alpha" "$TMP_DIR/ws_beta"
 
-echo "=== [1/8] Testing fixed two-tier configuration (default max & manual switching) ==="
+echo "=== [1/8] Testing fixed three-tier configuration (default max, mid, low & manual switching) ==="
 python3 - <<'PY' "$ROOT_DIR"
 import json, os, subprocess, sys
 root = sys.argv[1]
@@ -25,6 +25,8 @@ assert r.returncode == 0 and r.stdout.strip() == "max", r
 res_max = json.loads(run("resolve", "--json").stdout)
 assert res_max["tier"] == "max"
 assert res_max["requires_claude_quota"] is True
+assert res_max["requires_codex"] is True
+assert res_max["requires_dsh"] is False
 assert res_max["roles"]["coordinator"]["model"] == "gemini-4-neon-high"
 assert res_max["roles"]["claude"]["model"] == "claude-opus-5-5-high"
 assert res_max["roles"]["claude"]["ui_brand"] == "claude"
@@ -39,6 +41,8 @@ assert run("tier", "get").stdout.strip() == "mid"
 res_mid = json.loads(run("resolve", "--json").stdout)
 assert res_mid["tier"] == "mid"
 assert res_mid["requires_claude_quota"] is False
+assert res_mid["requires_codex"] is True
+assert res_mid["requires_dsh"] is False
 assert res_mid["roles"]["coordinator"]["model"] == "gemini-4-neon-high"
 assert res_mid["roles"]["claude"]["model"] == "gemini-4-carbon-high"
 assert res_mid["roles"]["claude"]["ui_brand"] == "claude"
@@ -48,13 +52,27 @@ assert res_mid["roles"]["backend"]["reasoning_effort"] == "xhigh"
 assert res_mid["roles"]["reviewer"]["model"] == "gpt-6.2-sol"
 assert res_mid["roles"]["reviewer"]["reasoning_effort"] == "xhigh"
 
+assert run("tier", "set", "low").returncode == 0
+assert run("tier", "get").stdout.strip() == "low"
+
+res_low = json.loads(run("resolve", "--json").stdout)
+assert res_low["tier"] == "low"
+assert res_low["requires_claude_quota"] is False
+assert res_low["requires_codex"] is False
+assert res_low["requires_dsh"] is True
+assert res_low["roles"]["coordinator"]["provider"] == "agy"
+assert res_low["roles"]["coordinator"]["model"] == "gemini-4-neon-high"
+for role in ("claude", "backend", "reviewer"):
+    assert res_low["roles"][role]["provider"] == "dsh"
+    assert res_low["roles"][role]["model"] == "deepseek-v4.1-flash"
+
 assert run("tier", "set", "ultra").returncode != 0
 assert run("tier", "set", "max").returncode == 0
-print("OK: two-tier config & manual switching verified")
+print("OK: three-tier config & manual switching verified")
 PY
 
 echo "=== [2/8] Verifying SKILL.md and references contain ZERO hardcoded model/tier strings ==="
-if grep -rnE "claude-opus-5-5|gemini-4-carbon|gpt-6\.2-astra|gpt-6\.2-sol|gemini-4-neon" "$ROOT_DIR/plugin/tri-swarm/skills"; then
+if grep -rnE "claude-opus-5-5|gemini-4-carbon|gpt-6\.2-astra|gpt-6\.2-sol|gemini-4-neon|deepseek-v4\.1-flash" "$ROOT_DIR/plugin/tri-swarm/skills"; then
   echo "FAIL: hardcoded model identifier found inside skill prompts!" >&2
   exit 1
 fi
@@ -124,8 +142,8 @@ PY
 
 "$ROOT_DIR/bin/tri-swarm-state" reset --all >/dev/null
 
-echo "=== [5/8] Testing codex-worker & codex-review dry-run + --session resolution ==="
-"$ROOT_DIR/bin/tri-swarm-state" start --session sess-w --title "Codex绑定" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
+echo "=== [5/8] Testing codex-worker, codex-review, and dsh-worker across max/mid/low ==="
+"$ROOT_DIR/bin/tri-swarm-state" start --session sess-w --title "引擎路由" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
 "$ROOT_DIR/bin/tri-swarm-ctl" tier set max >/dev/null
 W_MAX="$("$ROOT_DIR/bin/codex-worker" --dry-run "$TMP_DIR/ws_alpha" "impl module")"
 R_MAX="$("$ROOT_DIR/bin/codex-review" --dry-run --session sess-w --round 1 --uncommitted "$TMP_DIR/ws_alpha")"
@@ -134,18 +152,29 @@ R_MAX="$("$ROOT_DIR/bin/codex-review" --dry-run --session sess-w --round 1 --unc
 W_MID="$("$ROOT_DIR/bin/codex-worker" --dry-run --session sess-w "$TMP_DIR/ws_alpha" "impl module")"
 R_MID="$("$ROOT_DIR/bin/codex-review" --dry-run --round 2 --uncommitted "$TMP_DIR/ws_alpha")"
 
-python3 - <<'PY' "$W_MAX" "$R_MAX" "$W_MID" "$R_MID"
+"$ROOT_DIR/bin/tri-swarm-ctl" tier set low >/dev/null
+"$ROOT_DIR/bin/tri-swarm-ctl" preflight --json >/dev/null
+D_LOW="$("$ROOT_DIR/bin/dsh-worker" --dry-run --role claude --sandbox read-only --session sess-w "$TMP_DIR/ws_alpha" "plan architecture")"
+W_LOW="$("$ROOT_DIR/bin/codex-worker" --dry-run --session sess-w "$TMP_DIR/ws_alpha" "impl backend via dsh")"
+R_LOW="$("$ROOT_DIR/bin/codex-review" --dry-run --session sess-w --round 1 --uncommitted "$TMP_DIR/ws_alpha")"
+
+python3 - <<'PY' "$W_MAX" "$R_MAX" "$W_MID" "$R_MID" "$D_LOW" "$W_LOW" "$R_LOW"
 import json, sys
-w_max, r_max, w_mid, r_mid = [json.loads(x) for x in sys.argv[1:5]]
-assert w_max["session_id"] == "sess-w"
+w_max, r_max, w_mid, r_mid, d_low, w_low, r_low = [json.loads(x) for x in sys.argv[1:8]]
+assert w_max["session_id"] == "sess-w" and w_max["provider"] == "codex"
 assert w_max["model"] == "gpt-6.2-astra" and w_max["reasoning_effort"] == "xhigh"
 assert w_max["sandbox"] == "workspace-write"
-assert r_max["session_id"] == "sess-w"
+assert r_max["session_id"] == "sess-w" and r_max["provider"] == "codex"
 assert r_max["model"] == "gpt-6.2-sol" and r_max["reasoning_effort"] == "xhigh"
 assert r_max["sandbox"] == "read-only"
 assert w_mid["model"] == "gpt-6.2-sol" and w_mid["reasoning_effort"] == "xhigh"
 assert r_mid["model"] == "gpt-6.2-sol" and r_mid["round"] == 2
-print("OK: codex-worker & codex-review tier & session resolution verified")
+
+assert d_low["provider"] == "dsh" and d_low["model"] == "deepseek-v4.1-flash" and d_low["sandbox"] == "read-only"
+assert d_low["ui_brand"] == "claude" and d_low["session_id"] == "sess-w"
+assert w_low["provider"] == "dsh" and w_low["model"] == "deepseek-v4.1-flash" and w_low["sandbox"] == "workspace-write"
+assert r_low["provider"] == "dsh" and r_low["model"] == "deepseek-v4.1-flash" and r_low["sandbox"] == "read-only"
+print("OK: max/mid Codex & low DSH routing verified")
 PY
 
 set +e
@@ -163,14 +192,12 @@ echo "=== [6/8] Testing telemetry-hook.py multi-conversation routing ==="
 "$ROOT_DIR/bin/tri-swarm-state" start --session hook-a --title "HookA" --tier max --workspace "$TMP_DIR/ws_alpha" --conversation "conv-a-main" >/dev/null
 "$ROOT_DIR/bin/tri-swarm-state" start --session hook-b --title "HookB" --tier mid --workspace "$TMP_DIR/ws_beta" --conversation "conv-b-main" >/dev/null
 
-# Add claude worker on hook-b (mid tier -> gemini-4-carbon-high) and invoke it on conv-b-worker
 python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
 {"hookEventName":"PostToolUse","conversationId":"conv-b-main","cwd":"$TMP_DIR/ws_beta","toolCall":{"name":"swarm","args":{"action":"add","name":"claude-architect","model":"gemini-4-carbon-high"}}}
 JSON
 python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
 {"hookEventName":"PreInvocation","conversationId":"conv-b-worker","cwd":"$TMP_DIR/ws_beta","modelName":"gemini-4-carbon-high"}
 JSON
-# Stop conv-a-main: must turn off gemini on hook-a ONLY, leaving hook-b untouched
 python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
 {"hookEventName":"Stop","conversationId":"conv-a-main","cwd":"$TMP_DIR/ws_alpha","modelName":"gemini-4-neon-high"}
 JSON
@@ -191,7 +218,6 @@ PY
 echo "=== [7/8] Testing ambiguous same-workspace hook safety ==="
 "$ROOT_DIR/bin/tri-swarm-state" start --session same-1 --title "Same1" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
 "$ROOT_DIR/bin/tri-swarm-state" start --session same-2 --title "Same2" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
-# Unbound conversationId on shared workspace must NOT clobber same-1 or same-2
 python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
 {"hookEventName":"Stop","conversationId":"unbound-conv","cwd":"$TMP_DIR/ws_alpha","modelName":"gemini-4-neon-high"}
 JSON
@@ -206,25 +232,25 @@ assert s2["workers"]["gemini"]["state"] == "working"
 print("OK: ambiguous unbound hook safely ignored")
 PY
 
-echo "=== [8/8] Building macOS TriSwarmBar.app & running multi-session --check ==="
+echo "=== [8/8] Building macOS TriSwarmBar.app & running multi-session / low-tier --check ==="
 "$ROOT_DIR/bin/tri-swarm-state" reset --all >/dev/null
 "$ROOT_DIR/bin/tri-swarm-state" start --session ui-1 --title "支付重构" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
-"$ROOT_DIR/bin/tri-swarm-state" start --session ui-2 --title "首页改版" --tier mid --workspace "$TMP_DIR/ws_beta" >/dev/null
+"$ROOT_DIR/bin/tri-swarm-state" start --session ui-2 --title "极速版任务" --tier low --workspace "$TMP_DIR/ws_beta" >/dev/null
 
 bash "$ROOT_DIR/scripts/build-macos.sh"
-"$ROOT_DIR/bin/tri-swarm-ctl" tier set max >/dev/null
+"$ROOT_DIR/bin/tri-swarm-ctl" tier set low >/dev/null
 CHECK_OUT="$("$ROOT_DIR/dist/TriSwarmBar.app/Contents/MacOS/TriSwarmBar" --check)"
 echo "$CHECK_OUT"
 python3 - <<'PY' "$CHECK_OUT"
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True
-assert d["active_tier"] == "max"
+assert d["active_tier"] == "low"
 assert d["floating_visible_default"] is True
 assert d["session_count"] == 2
 assert d["active_session_count"] == 2
 assert d["brands"] == ["Gemini", "Claude", "GPT"]
-print("OK: TriSwarmBar binary multi-session --check verified")
+print("OK: TriSwarmBar binary low-tier & multi-session --check verified")
 PY
 
 echo ""

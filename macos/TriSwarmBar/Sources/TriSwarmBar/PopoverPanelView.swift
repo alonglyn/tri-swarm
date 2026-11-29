@@ -184,9 +184,10 @@ struct PopoverPanelView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 8) {
+                    let effectiveTier = session.status == .idle ? store.activeTier : session.tier
                     ForEach(ModelBrand.allCases) { brand in
                         let wInfo = session.workerInfo(for: brand)
-                        ModelCardView(brand: brand, info: wInfo)
+                        ModelCardView(brand: brand, info: wInfo, tier: effectiveTier)
                     }
                 }
             }
@@ -388,18 +389,20 @@ private struct StageRowView: View {
 private struct ModelCardView: View {
     let brand: ModelBrand
     let info: WorkerInfo
+    let tier: Tier
 
     private var isWorking: Bool { info.state == .working }
+    private var tint: Color { brand.accentColor(for: tier) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                BrandGlyphView(brand: brand, isLit: isWorking || info.state == .waiting, size: 13)
-                Text(brand.displayName)
+                BrandGlyphView(brand: brand, isLit: isWorking || info.state == .waiting, tier: tier, size: 13)
+                Text(brand.displayName(for: tier))
                     .font(.system(size: 11.5, weight: .semibold))
                 Spacer()
                 Circle()
-                    .fill(isWorking ? brand.accentColor : Color.secondary.opacity(0.3))
+                    .fill(isWorking ? tint : Color.secondary.opacity(0.3))
                     .frame(width: 6, height: 6)
             }
 
@@ -410,7 +413,7 @@ private struct ModelCardView: View {
 
             Text(isWorking && !info.task.isEmpty ? info.task : info.state.label)
                 .font(.system(size: 10))
-                .foregroundStyle(isWorking ? brand.accentColor : .secondary.opacity(0.75))
+                .foregroundStyle(isWorking ? tint : .secondary.opacity(0.75))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -418,11 +421,11 @@ private struct ModelCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isWorking ? brand.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
+                .fill(isWorking ? tint.opacity(0.14) : Color.primary.opacity(0.05))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(isWorking ? brand.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+                .stroke(isWorking ? tint.opacity(0.6) : Color.clear, lineWidth: 1)
         )
     }
 }

@@ -1,30 +1,31 @@
 # TriSwarm — AGY 三模型协同交付工作流与 macOS 顶栏插件
 
-基于 **Antigravity (AGY) 原生 `/swarm`** 构建的三模型协同交付仓库，将「**Gemini 主控与文案顾问 + Claude 独立方案与前端审美 + Codex GPT 后端主力与双轮代码审查**」的协作模式封装为可直接安装的 AGY 插件与 macOS 原生顶栏状态面板，并支持**多会话并发隔离**。
+基于 **Antigravity (AGY) 原生 `/swarm`** 构建的三模型协同交付仓库，将「**Gemini 主控与文案顾问 + 独立方案与前端审美 + 后端主力与双轮代码审查**」的协作模式封装为可直接安装的 AGY 插件与 macOS 原生顶栏状态面板，并支持**多会话并发隔离**与**三档固定配置**。
 
-## 固定双档方案（默认最高档，需手动切换）
+## 固定三档方案（默认最高档，需手动切换）
 
-所有模型与推理深度均由 `config/tiers.json` 与 `~/.config/tri-swarm/config.json` 固定管理，**绝不写死在提示词中**：
+所有模型、引擎与推理深度均由 `config/tiers.json` 与 `~/.config/tri-swarm/config.json` 固定管理，**绝不写死在提示词中**：
 
-| 档位 | 主控 (Coordinator) | 独立方案与前端 (UI 统一展示为 Claude) | 后端主力 (Codex) | 代码审查门禁 (Codex) | 前置要求 |
+| 档位 | 主控 (Coordinator) | 独立方案与前端 | 后端主力 | 代码审查门禁 | 前置要求 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **最高档 (`max`，默认)** | `gemini-4-neon-high` | `claude-opus-5-5-high` | `gpt-6.2-astra` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI + AGY Claude 额度 |
-| **中档 (`mid`)** | `gemini-4-neon-high` | `gemini-4-carbon-high`（前端仍展示 `Claude`） | `gpt-6.2-sol` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI |
+| **最高档 (`max`，默认)** | `gemini-4-neon-high` | `claude-opus-5-5-high` (UI: `Claude`) | `gpt-6.2-astra` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI + AGY Claude 额度 |
+| **中档 (`mid`)** | `gemini-4-neon-high` | `gemini-4-carbon-high` (UI: `Claude`) | `gpt-6.2-sol` (`xhigh`) | `gpt-6.2-sol` (`xhigh`) | 本机 Codex CLI |
+| **最低档 (`low`)** | `gemini-4-neon-high` | `deepseek-v4.1-flash` (`DSH`) | `deepseek-v4.1-flash` (`DSH`) | `deepseek-v4.1-flash` (`DSH`) | 本机 DSH (`DeepSeek Harness`) |
 
-> 当处于最高档且 AGY 订阅中的 Claude 额度耗尽时，`/tri-swarm` 会暂停提示，由你手动切换至中档，不会擅自静默降级。
+> 当处于最高档且 AGY 订阅中的 Claude 额度耗尽时，`/tri-swarm` 会暂停提示，由你手动切换至中档或最低档，不会擅自静默降级。
 
 ---
 
 ## 协同全链路
 
 ```text
-[1. 需求理解] ──▶ [2. 双独立方案 (Gemini + Claude) & 拍板]
+[1. 需求理解] ──▶ [2. 双独立方案 & 拍板]
                         │
                         ▼
-[3. 前端设计与文案交互打磨 (Claude + Gemini 顾问)]
+[3. 前端设计与文案交互打磨]
                         │
                         ▼
-[4. 接口定死 · 前后端并行开发 (Claude 前端 + codex-worker 后端)]
+[4. 接口定死 · 前后端并行开发 (codex-worker / dsh-worker)]
                         │
                         ▼
 [5. 强制只读代码审查 (codex-review 两级严重度 · 最多 2 轮)]
@@ -52,15 +53,16 @@ tri-swarm-state delete <id>     # 删除指定会话
 
 ## 仓库结构
 
-- `config/tiers.json`：最高档 / 中档固定模型配置
+- `config/tiers.json`：最高档 / 中档 / 最低档固定模型配置
 - `bin/`：
-  - `tri-swarm-ctl`：档位查看/手动切换、依赖与额度预检、角色解析
-  - `tri-swarm-state`：按会话隔离管理 `~/.tri-swarm/sessions/<id>.json` 工作流进度与三模型状态
-  - `codex-worker`：带工作树沙盒（`workspace-write`）与遥测的 Codex 后端派活器
-  - `codex-review`：带只读沙盒（`read-only`）、两级严重度与两轮上限的 Codex 审查门禁
+  - `tri-swarm-ctl`：档位查看/手动切换、Codex/DSH 依赖与额度预检、角色解析
+  - `tri-swarm-state`：按会话隔离管理 `~/.tri-swarm/sessions/<id>.json` 工作流进度与状态
+  - `codex-worker`：后端派活器（高/中档走 Codex `workspace-write`，最低档自动走 DSH `workspace-write`）
+  - `codex-review`：两级严重度、两轮上限只读审查门禁（高/中档走 Codex，最低档自动走 DSH）
+  - `dsh-worker`：DSH (`DeepSeek Harness`) 独立调度器（最低档用于方案与前端角色）
 - `plugin/tri-swarm/`：AGY 插件包（含 `/tri-swarm` Skill 与按会话路由的生命周期遥测 Hooks）
 - `.agents/plugins.json`：在本仓库内打开 AGY 时自动发现 `plugin/tri-swarm`
-- `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板（支持多会话切换）
+- `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板（支持多会话切换与三档显示）
 - `scripts/`：`build-macos.sh`、`install.sh`、`uninstall.sh`、`test.sh`
 
 ---
@@ -79,15 +81,16 @@ bash scripts/install.sh
 open ~/Applications/TriSwarmBar.app
 ```
 
-> 请确保 `~/.local/bin` 在你的 `PATH` 中，以便主控可直接调用 `tri-swarm-ctl`、`tri-swarm-state`、`codex-worker`、`codex-review`。
+> 请确保 `~/.local/bin` 在你的 `PATH` 中，以便主控可直接调用 `tri-swarm-ctl`、`tri-swarm-state`、`codex-worker`、`codex-review`、`dsh-worker`。
 
 ### 2. 手动切换档位
 
-可通过顶栏 `TriSwarmBar` 面板直接点击 **最高档 / 中档**，或使用 CLI：
+可通过顶栏 `TriSwarmBar` 面板直接点击 **最高档 / 中档 / 最低档**，或使用 CLI：
 
 ```bash
-tri-swarm-ctl show           # 查看当前档位、模型映射与会话统计
+tri-swarm-ctl show           # 查看当前档位、模型映射与 Codex/DSH 状态
 tri-swarm-ctl tier set mid   # 手动切换至中档
+tri-swarm-ctl tier set low   # 手动切换至最低档 (DSH DeepSeek V4.1 Flash)
 tri-swarm-ctl tier set max   # 手动切换回最高档
 ```
 
@@ -97,8 +100,8 @@ tri-swarm-ctl tier set max   # 手动切换回最高档
 
 ### 4. macOS 顶栏插件（`TriSwarmBar`）
 
-- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方展示 **Gemini / Claude / GPT** 三个模型图标，对应 Worker 工作时即时点亮发光；存在多个会话时，右上角会显示 `‹ 1/2 ›` 切换胶囊方便快速切换查看。
-- **展开完整面板**：点击菜单栏图标（并发多个活跃会话时图标旁会显示活跃数量）或悬浮窗展开按钮，可查看所有活跃与近期会话列表、切换或钉住目标会话、查看 6 阶段明细、三模型当前任务、最近动态、手动切换档位，也可点击「演示预览」同时体验双会话并行点亮效果。
+- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方实时点亮当前工作的模型图标（高/中档显示 **Gemini / Claude / GPT**；最低档显示 **Gemini / DeepSeek 方案 / DeepSeek 开发**）；多会话时顶部显示 `‹ 1/2 ›` 切换胶囊。
+- **展开完整面板**：点击菜单栏图标可查看所有活跃与近期会话列表、切换或钉住目标会话、查看 6 阶段明细、三模型卡片、最近动态、手动切换三档，也可点击「演示预览」直观体验多会话并发点亮效果。
 
 ### 5. 运行测试套件
 

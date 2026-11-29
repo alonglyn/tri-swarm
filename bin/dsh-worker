@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Sandboxed DSH (DeepSeek Harness) worker wrapper reading fixed-tier config."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from tri_swarm_common import (
+    append_event,
+    build_dsh_command,
+    discover_dsh_binary,
+    mutate_session,
+    new_session_id,
+    normalize_workspace,
+    now_ts,
+    resolve_dsh_provider,
+    resolve_session_id,
+    resolve_tier_config,
+    run_dsh_headless,
+)
+
+ROLE_TO_BRAND = {
+    "claude": "claude",
+    "backend": "gpt",
+    "reviewer": "gpt",
+}
+ROLE_DEFAULT_LABEL = {
+    "claude": "方案与前端 (DSH)",
+    "backend": "后端实现 (DSH)",
+    "reviewer": "代码审查 (DSH)",
+}
+
+
+def _set_brand_state(
+    session_id: str,
+    workdir: Path,
+    brand: str,
+    role_label: str,
+    state_val: str,
+    task_label: str,
+    pid: int | None,
+    event_msg: str | None = None,
+) -> None:
+    def _mutate(st):
+        ts = now_ts()
+        if st.get("status") == "idle" and state_val == "working":
+            st["status"] = "running"
+            st["startedAt"] = st.get("startedAt") or ts
+            st["title"] = st.get("title") or task_label
+        w = st["workers"][brand]
+        w["state"] = state_val
+        w["role"] = role_label
+        w["task"] = task_label if state_val == "working" else ""
+        w["workerName"] = "dsh-worker"
+        w["pid"] = pid if state_val == "working" else None
+        w["updatedAt"] = ts
+        if event_msg:
+            append_event(st, brand, event_msg, stage=st.get("currentStage", "dev"))
+        return st
+
+    try:
+        mutate_session(session_id, _mutate, workspace=normalize_workspace(str(workdir)))
+    except Exception:
+        pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="dsh-worker",
+        description="Run DSH headless worker using the active TriSwarm fixed tier",
+    )
+    parser.add_argument(
+        "--role",
+        default="claude",
+        choices=("claude", "backend", "reviewer"),
+        help="Target role from active tier (default: claude)",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default="workspace-write",
+        choices=("read-only", "workspace-write"),
+        help="DSH permission mode (default: workspace-write)",
+    )
+    parser.add_argument("--resume", dest="resume_session", help="Resume an existing DSH session ID")
+    parser.add_argument("--session", dest="swarm_session", help="Target TriSwarm session ID")
+    parser.add_argument("--task-label", help="Short task label for TriSwarmBar HUD")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved command JSON without executing")
+    parser.add_argument("workdir", help="Target worktree or workspace directory")
+    parser.add_argument("prompt", help="Task prompt for DSH worker")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    workdir = Path(args.workdir).expanduser().resolve()
+    if not workdir.is_dir():
+        print(f"Error: workdir does not exist: {workdir}", file=sys.stderr)
+        return 2
+
+    resolved_sid = resolve_session_id(
+        explicit_id=args.swarm_session,
+        workspace=str(workdir),
+        allow_fallback_latest=False,
+    )
+
+    tier_cfg = resolve_tier_config()
+    role_spec = tier_cfg["roles"][args.role]
+    model = role_spec["model"]
+    ui_brand = role_spec.get("ui_brand") or ROLE_TO_BRAND[args.role]
+    task_label = args.task_label or ROLE_DEFAULT_LABEL[args.role]
+    role_label = ROLE_DEFAULT_LABEL[args.role]
+
+    dsh_bin = discover_dsh_binary()
+    if not dsh_bin:
+        print(
+            "Error: DSH CLI binary not found. Install DeepSeek Harness.app or set TRI_SWARM_DSH_BIN.",
+            file=sys.stderr,
+        )
+        return 1
+
+    dsh_provider = resolve_dsh_provider()
+
+    if args.dry_run:
+        cmd = build_dsh_command(
+            dsh_bin=dsh_bin,
+            patch_path=Path("<ephemeral-patch.yml>"),
+            sandbox_mode=args.sandbox,
+            prompt=args.prompt,
+            resume_session=args.resume_session,
+        )
+        payload = {
+            "tier": tier_cfg["tier"],
+            "role": args.role,
+            "ui_brand": ui_brand,
+            "provider": "dsh",
+            "session_id": resolved_sid,
+            "dsh_bin": dsh_bin,
+            "dsh_provider": dsh_provider,
+            "model": model,
+            "sandbox": args.sandbox,
+            "workdir": str(workdir),
+            "cmd": cmd,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    active_sid = resolved_sid or new_session_id()
+    exit_code = 1
+    try:
+        exit_code, _output = run_dsh_headless(
+            dsh_bin=dsh_bin,
+            provider=dsh_provider,
+            model=model,
+            sandbox_mode=args.sandbox,
+            workdir=workdir,
+            prompt=args.prompt,
+            resume_session=args.resume_session,
+            on_start=lambda pid: _set_brand_state(
+                active_sid,
+                workdir,
+                ui_brand,
+                role_label,
+                "working",
+                task_label,
+                pid,
+                event_msg=f"DSH ({model}) 开始{role_label}：{task_label}",
+            ),
+        )
+        return exit_code
+    finally:
+        note = (
+            f"DSH 完成{role_label}：{task_label}"
+            if exit_code == 0
+            else f"DSH {role_label}退出 (code={exit_code})：{task_label}"
+        )
+        _set_brand_state(active_sid, workdir, ui_brand, role_label, "idle", "", None, event_msg=note)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

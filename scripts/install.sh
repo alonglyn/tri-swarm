@@ -14,7 +14,7 @@ ln -sfn "$ROOT_DIR/plugin/tri-swarm" "$AGY_PLUGIN_DIR/tri-swarm"
 
 echo "[install] Linking CLI commands to $LOCAL_BIN_DIR..."
 mkdir -p "$LOCAL_BIN_DIR"
-for cmd in tri-swarm-ctl tri-swarm-state codex-worker codex-review; do
+for cmd in tri-swarm-ctl tri-swarm-state codex-worker codex-review dsh-worker; do
   chmod +x "$ROOT_DIR/bin/$cmd"
   ln -sfn "$ROOT_DIR/bin/$cmd" "$LOCAL_BIN_DIR/$cmd"
 done
@@ -25,7 +25,9 @@ if [ ! -f "$CONFIG_FILE" ]; then
   cat > "$CONFIG_FILE" <<'JSON'
 {
   "active_tier": "max",
-  "codex_bin": ""
+  "codex_bin": "",
+  "dsh_bin": "",
+  "dsh_provider": ""
 }
 JSON
 else
@@ -48,7 +50,7 @@ cat <<EOF
 
 安装完成：
 1. AGY 插件已链接到: $AGY_PLUGIN_DIR/tri-swarm
-2. CLI 工具已链接到: $LOCAL_BIN_DIR/{tri-swarm-ctl,tri-swarm-state,codex-worker,codex-review}
+2. CLI 工具已链接到: $LOCAL_BIN_DIR/{tri-swarm-ctl,tri-swarm-state,codex-worker,codex-review,dsh-worker}
    （请确保 $LOCAL_BIN_DIR 已加入 PATH）
 3. 顶栏应用已安装到: $APP_TARGET
 

@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "default_tier": "max",
+  "tiers": {
+    "max": {
+      "label": "最高档",
+      "short_label": "MAX",
+      "description": "Gemini 4 Neon 主控，Claude Opus 5.5 独立方案与前端，GPT-6.2 Astra (xhigh) 后端主力，GPT-6.2 Sol (xhigh) 代码审查",
+      "requires_claude_quota": true,
+      "requires_codex": true,
+      "roles": {
+        "coordinator": {
+          "provider": "agy",
+          "model": "gemini-4-neon-high",
+          "ui_brand": "gemini",
+          "display_name": "Gemini 4 Neon"
+        },
+        "claude": {
+          "provider": "agy",
+          "model": "claude-opus-5-5-high",
+          "ui_brand": "claude",
+          "display_name": "Claude"
+        },
+        "backend": {
+          "provider": "codex",
+          "model": "gpt-6.2-astra",
+          "reasoning_effort": "xhigh",
+          "ui_brand": "gpt",
+          "display_name": "GPT-6.2 Astra (xhigh)"
+        },
+        "reviewer": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "xhigh",
+          "ui_brand": "gpt",
+          "display_name": "GPT-6.2 Sol (xhigh)"
+        }
+      }
+    },
+    "mid": {
+      "label": "中档",
+      "short_label": "MID",
+      "description": "Gemini 4 Neon 主控，Claude 角色由 4 Carbon 驱动（前端展示仍为 Claude），GPT-6.2 Sol (xhigh) 负责后端主力与代码审查",
+      "requires_claude_quota": false,
+      "requires_codex": true,
+      "roles": {
+        "coordinator": {
+          "provider": "agy",
+          "model": "gemini-4-neon-high",
+          "ui_brand": "gemini",
+          "display_name": "Gemini 4 Neon"
+        },
+        "claude": {
+          "provider": "agy",
+          "model": "gemini-4-carbon-high",
+          "ui_brand": "claude",
+          "display_name": "Claude"
+        },
+        "backend": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "xhigh",
+          "ui_brand": "gpt",
+          "display_name": "GPT-6.2 Sol (xhigh)"
+        },
+        "reviewer": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "xhigh",
+          "ui_brand": "gpt",
+          "display_name": "GPT-6.2 Sol (xhigh)"
+        }
+      }
+    }
+  }
+}

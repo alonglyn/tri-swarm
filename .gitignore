@@ -1,0 +1,13 @@
+# Build & packaging outputs
+macos/TriSwarmBar/.build/
+macos/TriSwarmBar/.swiftpm/
+dist/
+
+# macOS & Python artifacts
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.tmp/
+*.swp
+*~

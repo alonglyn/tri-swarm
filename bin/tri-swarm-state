@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Runtime state manager for TriSwarm HUD and menu bar panel (~/.tri-swarm/state.json)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from tri_swarm_common import (
+    STAGE_ORDER,
+    VALID_BRANDS,
+    VALID_STAGE_STATES,
+    VALID_TIERS,
+    VALID_WORKER_STATES,
+    append_event,
+    load_user_config,
+    make_default_state,
+    mutate_state,
+    new_session_id,
+    now_ts,
+    read_state_unlocked,
+    state_lock,
+)
+
+
+def cmd_start(title: str, tier: str | None, session_id: str | None) -> int:
+    active_tier = tier or load_user_config()["active_tier"]
+    if active_tier not in VALID_TIERS:
+        print(f"Error: invalid tier '{active_tier}'", file=sys.stderr)
+        return 2
+    sid = session_id or new_session_id()
+
+    def _start(_state):
+        ts = now_ts()
+        st = make_default_state(tier=active_tier)
+        st["sessionId"] = sid
+        st["title"] = title
+        st["status"] = "running"
+        st["currentStage"] = "intake"
+        st["startedAt"] = ts
+        st["stages"]["intake"]["status"] = "active"
+        st["stages"]["intake"]["detail"] = "理解需求与代码库"
+        st["stages"]["intake"]["updatedAt"] = ts
+        st["workers"]["gemini"]["state"] = "working"
+        st["workers"]["gemini"]["role"] = "主控"
+        st["workers"]["gemini"]["task"] = "分析需求并检查依赖"
+        st["workers"]["gemini"]["workerName"] = "coordinator"
+        st["workers"]["gemini"]["updatedAt"] = ts
+        append_event(st, "gemini", f"启动协作任务：{title}", stage="intake")
+        return st
+
+    updated = mutate_state(_start)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_stage(
+    stage: str,
+    status: str,
+    detail: str | None,
+    round_num: int | None,
+    waiting_approval: bool,
+) -> int:
+    if stage not in STAGE_ORDER:
+        print(f"Error: unknown stage '{stage}'", file=sys.stderr)
+        return 2
+    if status not in VALID_STAGE_STATES:
+        print(f"Error: unknown stage status '{status}'", file=sys.stderr)
+        return 2
+
+    def _update(st):
+        ts = now_ts()
+        if st.get("status") == "idle":
+            st["status"] = "running"
+            st["startedAt"] = st.get("startedAt") or ts
+
+        target_idx = STAGE_ORDER.index(stage)
+        if status == "active":
+            for idx, name in enumerate(STAGE_ORDER):
+                if idx < target_idx and st["stages"][name]["status"] in ("pending", "active"):
+                    st["stages"][name]["status"] = "done"
+                    st["stages"][name]["updatedAt"] = ts
+            st["currentStage"] = stage
+
+        entry = st["stages"][stage]
+        entry["status"] = status
+        entry["updatedAt"] = ts
+        if detail is not None:
+            entry["detail"] = detail
+        if stage == "review" and round_num is not None:
+            entry["round"] = round_num
+
+        if waiting_approval:
+            st["status"] = "waiting_approval"
+        elif status == "blocked":
+            st["status"] = "blocked"
+        elif st.get("status") in ("waiting_approval", "blocked", "completed"):
+            st["status"] = "running"
+
+        msg = detail or f"阶段 {stage} -> {status}"
+        append_event(st, "system", msg, stage=stage)
+        return st
+
+    updated = mutate_state(_update)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_worker(
+    brand: str,
+    worker_state: str,
+    role: str | None,
+    task: str | None,
+    worker_name: str | None,
+    pid: int | None,
+) -> int:
+    if brand not in VALID_BRANDS:
+        print(f"Error: unknown brand '{brand}'", file=sys.stderr)
+        return 2
+    if worker_state not in VALID_WORKER_STATES:
+        print(f"Error: unknown worker state '{worker_state}'", file=sys.stderr)
+        return 2
+
+    def _update(st):
+        ts = now_ts()
+        if st.get("status") == "idle" and worker_state == "working":
+            st["status"] = "running"
+            st["startedAt"] = st.get("startedAt") or ts
+
+        w = st["workers"][brand]
+        prev_state = w.get("state")
+        w["state"] = worker_state
+        w["updatedAt"] = ts
+        if role is not None:
+            w["role"] = role
+        if task is not None:
+            w["task"] = task
+        elif worker_state == "idle":
+            w["task"] = ""
+        if worker_name is not None:
+            w["workerName"] = worker_name
+        if pid is not None:
+            w["pid"] = pid
+        elif worker_state != "working":
+            w["pid"] = None
+
+        if worker_state == "working" and (prev_state != "working" or task):
+            desc = task or role or "执行任务"
+            append_event(st, brand, f"{brand.upper()} 开始: {desc}", stage=st.get("currentStage", ""))
+        return st
+
+    updated = mutate_state(_update)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_event(brand: str, stage: str | None, message: str) -> int:
+    def _append(st):
+        append_event(st, brand, message, stage=stage or st.get("currentStage", ""))
+        return st
+
+    updated = mutate_state(_append)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_finish(summary: str | None) -> int:
+    def _finish(st):
+        ts = now_ts()
+        for name in STAGE_ORDER:
+            st["stages"][name]["status"] = "done"
+            st["stages"][name]["updatedAt"] = ts
+        st["currentStage"] = "verify"
+        st["status"] = "completed"
+        for brand in VALID_BRANDS:
+            st["workers"][brand]["state"] = "idle"
+            st["workers"][brand]["task"] = ""
+            st["workers"][brand]["pid"] = None
+            st["workers"][brand]["updatedAt"] = ts
+        append_event(st, "gemini", summary or "协作交付完成", stage="verify")
+        return st
+
+    updated = mutate_state(_finish)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_reset() -> int:
+    def _reset(_st):
+        return make_default_state()
+
+    updated = mutate_state(_reset)
+    print(json.dumps(updated, ensure_ascii=False))
+    return 0
+
+
+def cmd_show() -> int:
+    with state_lock():
+        st = read_state_unlocked()
+    print(json.dumps(st, ensure_ascii=False, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tri-swarm-state", description="TriSwarm runtime state CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Initialize a new TriSwarm session")
+    p_start.add_argument("--title", required=True, help="Short swarm session title")
+    p_start.add_argument("--tier", choices=VALID_TIERS, help="Active tier override")
+    p_start.add_argument("--session", help="Optional session ID")
+
+    p_stage = sub.add_parser("stage", help="Update workflow stage progress")
+    p_stage.add_argument("stage", choices=STAGE_ORDER)
+    p_stage.add_argument("--status", default="active", choices=VALID_STAGE_STATES)
+    p_stage.add_argument("--detail", help="Short stage detail")
+    p_stage.add_argument("--round", type=int, help="Review round (for review stage)")
+    p_stage.add_argument("--waiting-approval", action="store_true", help="Mark status waiting_approval")
+
+    p_worker = sub.add_parser("worker", help="Update a model worker icon state")
+    p_worker.add_argument("brand", choices=VALID_BRANDS)
+    p_worker.add_argument("state", choices=VALID_WORKER_STATES)
+    p_worker.add_argument("--role", help="Role display label")
+    p_worker.add_argument("--task", help="Short task description")
+    p_worker.add_argument("--name", help="Worker roster name")
+    p_worker.add_argument("--pid", type=int, help="External worker process PID")
+
+    p_event = sub.add_parser("event", help="Append an activity event")
+    p_event.add_argument("--brand", default="system", choices=(*VALID_BRANDS, "system"))
+    p_event.add_argument("--stage", choices=STAGE_ORDER)
+    p_event.add_argument("message")
+
+    p_finish = sub.add_parser("finish", help="Mark the swarm session completed")
+    p_finish.add_argument("--summary", help="Completion summary")
+
+    sub.add_parser("reset", help="Reset state to idle")
+    sub.add_parser("show", help="Print current state JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "start":
+        return cmd_start(args.title, args.tier, args.session)
+    if args.command == "stage":
+        return cmd_stage(args.stage, args.status, args.detail, args.round, args.waiting_approval)
+    if args.command == "worker":
+        return cmd_worker(args.brand, args.state, args.role, args.task, args.name, args.pid)
+    if args.command == "event":
+        return cmd_event(args.brand, args.stage, args.message)
+    if args.command == "finish":
+        return cmd_finish(args.summary)
+    if args.command == "reset":
+        return cmd_reset()
+    if args.command == "show":
+        return cmd_show()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

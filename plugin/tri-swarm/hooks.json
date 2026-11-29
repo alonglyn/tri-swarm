@@ -1,0 +1,37 @@
+{
+  "tri-swarm-telemetry": {
+    "PostToolUse": [
+      {
+        "matcher": "swarm|post_message",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/telemetry-hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/telemetry-hook.py",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/telemetry-hook.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/telemetry-hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

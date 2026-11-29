@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="g-gemini" x1="20" y1="16" x2="108" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="g-claude" x1="18" y1="74" x2="58" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97757"/>
+    </linearGradient>
+    <linearGradient id="g-gpt" x1="70" y1="74" x2="110" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Triangle orchestration edges -->
+  <path d="M64 30 L34 92 L94 92 Z" stroke="#94A3B8" stroke-width="5" stroke-linejoin="round" stroke-opacity="0.75"/>
+  <circle cx="64" cy="70" r="7" fill="#E2E8F0" fill-opacity="0.9"/>
+
+  <!-- Top node: Gemini (Coordinator) -->
+  <circle cx="64" cy="30" r="15" fill="url(#g-gemini)"/>
+  <path d="M64 20 L66.6 27.4 L74 30 L66.6 32.6 L64 40 L61.4 32.6 L54 30 L61.4 27.4 Z" fill="#FFFFFF"/>
+
+  <!-- Bottom-left node: Claude (Proposal & Frontend) -->
+  <circle cx="34" cy="92" r="14" fill="url(#g-claude)"/>
+  <circle cx="34" cy="92" r="5" fill="#FFFFFF"/>
+
+  <!-- Bottom-right node: GPT (Backend & Review) -->
+  <circle cx="94" cy="92" r="14" fill="url(#g-gpt)"/>
+  <rect x="88" y="86" width="12" height="12" rx="3" stroke="#FFFFFF" stroke-width="2.5"/>
+</svg>

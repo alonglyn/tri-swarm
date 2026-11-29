@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Two-tier read-only Codex code review gate reading fixed-tier config."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from tri_swarm_common import (
+    append_event,
+    discover_codex_binary,
+    mutate_state,
+    now_ts,
+    resolve_tier_config,
+)
+
+MAX_REVIEW_ROUNDS = 2
+
+
+def build_review_prompt(base_branch: str | None, uncommitted: bool, extra: str, round_num: int) -> str:
+    if base_branch:
+        scope = f"Review git diff against base branch `{base_branch}` (including committed and uncommitted changes)."
+    elif uncommitted:
+        scope = "Review all staged, unstaged, and untracked changes (`git status` and `git diff`)."
+    else:
+        scope = "Review recent changes in this repository (`git status`, `git diff`, and `git diff HEAD~1` if applicable)."
+
+    extra_block = f"\nAdditional focus:\n{extra.strip()}\n" if extra.strip() else ""
+
+    return f"""You are the final release code-review gate (Round {round_num} of {MAX_REVIEW_ROUNDS}).
+{scope}
+{extra_block}
+Strictly classify findings into TWO severity levels:
+1. BLOCKER (挡上线): ONLY concrete, reproducible defects that cause wrong calculations/money, data loss or corruption, auth/permission bypass, wrong external messages, or release-breaking crashes. Every BLOCKER MUST state file/line and a concrete trigger path. Do NOT list speculative edge cases requiring multiple unlikely coincidences as BLOCKER.
+2. SUGGESTION (建议): Code cleanliness, edge-case hardening, or minor style improvements that do NOT block release.
+
+Output format (mandatory first line):
+VERDICT: PASS   (if zero BLOCKER items)
+or
+VERDICT: BLOCK  (if one or more BLOCKER items exist)
+
+Then list:
+### BLOCKER
+- ... (or "None")
+
+### SUGGESTION
+- ... (or "None")
+"""
+
+
+def _update_review_state(
+    working: bool,
+    round_num: int,
+    pid: int | None,
+    stage_status: str | None = None,
+    detail: str | None = None,
+    event_msg: str | None = None,
+) -> None:
+    def _mutate(st):
+        ts = now_ts()
+        w = st["workers"]["gpt"]
+        w["state"] = "working" if working else "idle"
+        w["role"] = "代码审查"
+        w["task"] = f"第 {round_num}/{MAX_REVIEW_ROUNDS} 轮代码审查" if working else ""
+        w["workerName"] = "codex-review"
+        w["pid"] = pid if working else None
+        w["updatedAt"] = ts
+
+        rev = st["stages"]["review"]
+        rev["round"] = round_num
+        rev["updatedAt"] = ts
+        if stage_status:
+            rev["status"] = stage_status
+        if detail:
+            rev["detail"] = detail
+        if stage_status == "blocked":
+            st["status"] = "blocked"
+        elif working:
+            st["currentStage"] = "review"
+            rev["status"] = "active"
+            if st.get("status") == "idle":
+                st["status"] = "running"
+
+        if event_msg:
+            append_event(st, "gpt", event_msg, stage="review")
+        return st
+
+    try:
+        mutate_state(_mutate)
+    except Exception:
+        pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="codex-review",
+        description="Run Codex read-only review gate (max 2 rounds, two-tier severity)",
+    )
+    parser.add_argument("--round", dest="round_num", type=int, default=1, help="Review round (1 or 2)")
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument("--base", dest="base_branch", help="Compare against base branch")
+    scope_group.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes only")
+    parser.add_argument("--force", action="store_true", help="Allow round > 2 after manual user override")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved command JSON without executing")
+    parser.add_argument("workdir", help="Repository directory to review")
+    parser.add_argument("extra", nargs="?", default="", help="Optional extra review instructions")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.round_num < 1:
+        print("Error: --round must be >= 1.", file=sys.stderr)
+        return 2
+    if args.round_num > MAX_REVIEW_ROUNDS and not args.force:
+        print(
+            f"BLOCKED_ESCALATION: Code review exceeded max {MAX_REVIEW_ROUNDS} rounds "
+            f"(requested round {args.round_num}). Escalate to user to decide whether to merge or force another round (--force).",
+            file=sys.stderr,
+        )
+        return 3
+
+    workdir = Path(args.workdir).expanduser().resolve()
+    if not workdir.is_dir():
+        print(f"Error: workdir does not exist: {workdir}", file=sys.stderr)
+        return 2
+
+    tier_cfg = resolve_tier_config()
+    role_spec = tier_cfg["roles"]["reviewer"]
+    model = role_spec["model"]
+    effort = role_spec.get("reasoning_effort", "xhigh")
+
+    codex_bin = discover_codex_binary()
+    if not codex_bin:
+        print(
+            "Error: Codex CLI binary not found. Install Codex / ChatGPT app or set TRI_SWARM_CODEX_BIN.",
+            file=sys.stderr,
+        )
+        return 1
+
+    prompt = build_review_prompt(args.base_branch, args.uncommitted, args.extra, args.round_num)
+    with tempfile.NamedTemporaryFile(prefix="codex-review-out-", suffix=".txt", delete=False) as tf:
+        last_msg_path = Path(tf.name)
+
+    cmd = [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "-c",
+        f'model_reasoning_effort="{effort}"',
+        "-s",
+        "read-only",
+        "-C",
+        str(workdir),
+        "-o",
+        str(last_msg_path),
+        prompt,
+    ]
+
+    if args.dry_run:
+        last_msg_path.unlink(missing_ok=True)
+        payload = {
+            "tier": tier_cfg["tier"],
+            "role": "reviewer",
+            "round": args.round_num,
+            "max_rounds": MAX_REVIEW_ROUNDS,
+            "codex_bin": codex_bin,
+            "model": model,
+            "reasoning_effort": effort,
+            "sandbox": "read-only",
+            "workdir": str(workdir),
+            "cmd": cmd,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    proc: subprocess.Popen[str] | None = None
+    exit_code = 1
+    verdict_pass = False
+    verdict_block = False
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workdir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        _update_review_state(
+            working=True,
+            round_num=args.round_num,
+            pid=proc.pid,
+            detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查中 ({model})",
+            event_msg=f"GPT ({model} {effort}) 开始第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查",
+        )
+
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+        exit_code = proc.wait()
+        report = ""
+        if last_msg_path.is_file():
+            report = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+            if report:
+                print("\n--- CODEX REVIEW VERDICT ---")
+                print(report)
+
+        upper = report.upper()
+        verdict_block = "VERDICT: BLOCK" in upper
+        verdict_pass = ("VERDICT: PASS" in upper) and not verdict_block
+        if exit_code == 0 and verdict_block:
+            return 4
+        return exit_code
+    finally:
+        last_msg_path.unlink(missing_ok=True)
+        if exit_code == 0 and verdict_pass:
+            _update_review_state(
+                working=False,
+                round_num=args.round_num,
+                pid=None,
+                stage_status="done",
+                detail=f"第 {args.round_num} 轮审查通过",
+                event_msg=f"代码审查通过（第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮）",
+            )
+        elif verdict_block:
+            _update_review_state(
+                working=False,
+                round_num=args.round_num,
+                pid=None,
+                stage_status="blocked",
+                detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮发现阻断项",
+                event_msg=f"代码审查退回（第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮）",
+            )
+        else:
+            _update_review_state(
+                working=False,
+                round_num=args.round_num,
+                pid=None,
+                detail=f"审查异常退出 (code={exit_code})",
+                event_msg=f"代码审查异常退出 (code={exit_code})",
+            )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

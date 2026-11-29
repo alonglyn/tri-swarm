@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Control plane CLI for TriSwarm fixed tier selection and dependency preflight."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from tri_swarm_common import (
+    VALID_TIERS,
+    codex_auth_exists,
+    discover_codex_binary,
+    load_user_config,
+    mutate_state,
+    resolve_tier_config,
+    save_user_config,
+    state_file_path,
+    user_config_path,
+)
+
+
+def cmd_show(as_json: bool) -> int:
+    cfg = load_user_config()
+    resolved = resolve_tier_config(cfg["active_tier"])
+    codex_bin = discover_codex_binary()
+    payload = {
+        "active_tier": cfg["active_tier"],
+        "label": resolved["label"],
+        "short_label": resolved["short_label"],
+        "requires_claude_quota": resolved["requires_claude_quota"],
+        "requires_codex": resolved["requires_codex"],
+        "config_path": str(user_config_path()),
+        "state_path": str(state_file_path()),
+        "codex_bin": codex_bin,
+        "codex_available": codex_bin is not None,
+        "codex_auth_present": codex_auth_exists(),
+        "roles": resolved["roles"],
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Active Tier : {payload['active_tier']} ({payload['label']})")
+        print(f"Config File : {payload['config_path']}")
+        print(f"Codex CLI   : {codex_bin or 'NOT FOUND'}")
+        print(f"Codex Auth  : {'OK' if payload['codex_auth_present'] else 'MISSING (~/.codex/auth.json)'}")
+        print(f"Claude Quota: {'Required (AGY)' if payload['requires_claude_quota'] else 'Not required (Mid tier uses Carbon)'}")
+        print("Roles:")
+        for role_name, spec in payload["roles"].items():
+            effort = f" reasoning={spec['reasoning_effort']}" if spec.get("reasoning_effort") else ""
+            print(f"  - {role_name:11s}: {spec['provider']:5s} | model={spec['model']}{effort} | ui={spec['ui_brand']} ({spec['display_name']})")
+    return 0
+
+
+def cmd_tier_get() -> int:
+    print(load_user_config()["active_tier"])
+    return 0
+
+
+def cmd_tier_set(tier: str) -> int:
+    if tier not in VALID_TIERS:
+        print(f"Error: invalid tier '{tier}'. Allowed: {', '.join(VALID_TIERS)}", file=sys.stderr)
+        return 2
+    save_user_config(tier)
+    if state_file_path().is_file():
+        def _sync(state):
+            state["tier"] = tier
+            return state
+        mutate_state(_sync)
+    resolved = resolve_tier_config(tier)
+    print(f"Switched TriSwarm tier to '{tier}' ({resolved['label']}).")
+    return 0
+
+
+def cmd_resolve(role: str | None, as_json: bool) -> int:
+    resolved = resolve_tier_config()
+    if role:
+        if role not in resolved["roles"]:
+            print(
+                f"Error: unknown role '{role}'. Allowed: {', '.join(resolved['roles'].keys())}",
+                file=sys.stderr,
+            )
+            return 2
+        target = resolved["roles"][role]
+        if as_json:
+            print(json.dumps(target, ensure_ascii=False, indent=2))
+        else:
+            print(target["model"])
+        return 0
+
+    if as_json:
+        print(json.dumps(resolved, ensure_ascii=False, indent=2))
+    else:
+        for role_name, spec in resolved["roles"].items():
+            print(f"{role_name}: {spec['model']}")
+    return 0
+
+
+def cmd_codex_bin() -> int:
+    codex_bin = discover_codex_binary()
+    if not codex_bin:
+        print("Error: codex binary not found.", file=sys.stderr)
+        return 1
+    print(codex_bin)
+    return 0
+
+
+def cmd_preflight(as_json: bool) -> int:
+    resolved = resolve_tier_config()
+    codex_bin = discover_codex_binary()
+    auth_ok = codex_auth_exists()
+    errors = []
+    warnings = []
+
+    if not codex_bin:
+        errors.append(
+            "Codex CLI binary not found. Install ChatGPT/Codex CLI or set TRI_SWARM_CODEX_BIN / codex_bin in ~/.config/tri-swarm/config.json."
+        )
+    if not auth_ok:
+        warnings.append("Codex auth (~/.codex/auth.json) was not detected; codex exec may fail if not logged in.")
+
+    result = {
+        "ok": len(errors) == 0,
+        "tier": resolved["tier"],
+        "label": resolved["label"],
+        "requires_claude_quota": resolved["requires_claude_quota"],
+        "requires_codex": resolved["requires_codex"],
+        "codex_bin": codex_bin,
+        "codex_auth_present": auth_ok,
+        "roles": resolved["roles"],
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Preflight [{'PASS' if result['ok'] else 'FAIL'}] tier={result['tier']} ({result['label']})")
+        print(f"  codex_bin: {codex_bin or 'MISSING'}")
+        print(f"  requires_claude_quota: {result['requires_claude_quota']}")
+        for w in warnings:
+            print(f"  WARNING: {w}")
+        for e in errors:
+            print(f"  ERROR: {e}", file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tri-swarm-ctl", description="TriSwarm fixed-tier control CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("show", "status"):
+        p = sub.add_parser(name, help="Show active tier and resolved model configuration")
+        p.add_argument("--json", action="store_true", help="Output JSON")
+
+    tier_p = sub.add_parser("tier", help="Get or set the active fixed tier (max | mid)")
+    tier_sub = tier_p.add_subparsers(dest="tier_cmd", required=True)
+    tier_sub.add_parser("get", help="Print active tier")
+    tier_set = tier_sub.add_parser("set", help="Set active tier (max or mid)")
+    tier_set.add_argument("value", help="Target tier: max or mid")
+
+    res_p = sub.add_parser("resolve", help="Resolve active tier role configuration")
+    res_p.add_argument("role", nargs="?", help="Optional role: coordinator, claude, backend, reviewer")
+    res_p.add_argument("--json", action="store_true", help="Output JSON")
+
+    sub.add_parser("codex-bin", help="Print discovered Codex CLI binary path")
+
+    pre_p = sub.add_parser("preflight", help="Check Codex dependency and tier quota requirements")
+    pre_p.add_argument("--json", action="store_true", help="Output JSON")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command in ("show", "status"):
+        return cmd_show(args.json)
+    if args.command == "tier":
+        if args.tier_cmd == "get":
+            return cmd_tier_get()
+        if args.tier_cmd == "set":
+            return cmd_tier_set(args.value)
+    if args.command == "resolve":
+        return cmd_resolve(args.role, args.json)
+    if args.command == "codex-bin":
+        return cmd_codex_bin()
+    if args.command == "preflight":
+        return cmd_preflight(args.json)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Sandboxed Codex backend worker wrapper reading fixed-tier config and reporting HUD state."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from tri_swarm_common import (
+    append_event,
+    discover_codex_binary,
+    mutate_state,
+    now_ts,
+    resolve_tier_config,
+)
+
+
+def build_codex_cmd(
+    codex_bin: str,
+    model: str,
+    effort: str,
+    workdir: Path,
+    last_msg_path: Path,
+    prompt: str,
+    resume_session: str | None,
+) -> list[str]:
+    effort_cfg = f'model_reasoning_effort="{effort}"'
+    if resume_session:
+        return [
+            codex_bin,
+            "exec",
+            "resume",
+            "-m",
+            model,
+            "-c",
+            effort_cfg,
+            "-o",
+            str(last_msg_path),
+            resume_session,
+            prompt,
+        ]
+    return [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "-c",
+        effort_cfg,
+        "-s",
+        "workspace-write",
+        "-C",
+        str(workdir),
+        "-o",
+        str(last_msg_path),
+        prompt,
+    ]
+
+
+def _set_gpt_state(state_val: str, task_label: str, pid: int | None, event_msg: str | None = None) -> None:
+    def _mutate(st):
+        ts = now_ts()
+        w = st["workers"]["gpt"]
+        w["state"] = state_val
+        w["role"] = "后端主力"
+        w["task"] = task_label if state_val == "working" else ""
+        w["workerName"] = "codex-worker"
+        w["pid"] = pid if state_val == "working" else None
+        w["updatedAt"] = ts
+        if event_msg:
+            append_event(st, "gpt", event_msg, stage=st.get("currentStage", "dev"))
+        return st
+
+    try:
+        mutate_state(_mutate)
+    except Exception:
+        pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="codex-worker",
+        description="Run Codex backend worker using the active TriSwarm fixed tier",
+    )
+    parser.add_argument("--resume", dest="resume_session", help="Resume an existing Codex session ID")
+    parser.add_argument("--task-label", default="后端模块实现", help="Short task label for TriSwarmBar HUD")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved command JSON without executing")
+    parser.add_argument("workdir", help="Target worktree or workspace directory")
+    parser.add_argument("prompt", help="Frozen interface, requirements, and acceptance criteria")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    workdir = Path(args.workdir).expanduser().resolve()
+    if not workdir.is_dir():
+        print(f"Error: workdir does not exist: {workdir}", file=sys.stderr)
+        return 2
+
+    tier_cfg = resolve_tier_config()
+    role_spec = tier_cfg["roles"]["backend"]
+    model = role_spec["model"]
+    effort = role_spec.get("reasoning_effort", "xhigh")
+
+    codex_bin = discover_codex_binary()
+    if not codex_bin:
+        print(
+            "Error: Codex CLI binary not found. Install Codex / ChatGPT app or set TRI_SWARM_CODEX_BIN.",
+            file=sys.stderr,
+        )
+        return 1
+
+    with tempfile.NamedTemporaryFile(prefix="codex-worker-out-", suffix=".txt", delete=False) as tf:
+        last_msg_path = Path(tf.name)
+
+    cmd = build_codex_cmd(
+        codex_bin=codex_bin,
+        model=model,
+        effort=effort,
+        workdir=workdir,
+        last_msg_path=last_msg_path,
+        prompt=args.prompt,
+        resume_session=args.resume_session,
+    )
+
+    if args.dry_run:
+        last_msg_path.unlink(missing_ok=True)
+        payload = {
+            "tier": tier_cfg["tier"],
+            "role": "backend",
+            "codex_bin": codex_bin,
+            "model": model,
+            "reasoning_effort": effort,
+            "sandbox": "resume" if args.resume_session else "workspace-write",
+            "workdir": str(workdir),
+            "cmd": cmd,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    proc: subprocess.Popen[str] | None = None
+    exit_code = 1
+    try:
+        cwd = str(workdir)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        _set_gpt_state(
+            "working",
+            args.task_label,
+            proc.pid,
+            event_msg=f"GPT ({model} {effort}) 开始后端任务：{args.task_label}",
+        )
+
+        output_lines: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            output_lines.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+        exit_code = proc.wait()
+        combined = "".join(output_lines)
+
+        if last_msg_path.is_file():
+            last_msg = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+            if last_msg:
+                print("\n--- CODEX WORKER FINAL MESSAGE ---")
+                print(last_msg)
+
+        session_match = re.search(r"session id:\s*([0-9a-fA-F-]+)", combined)
+        if session_match:
+            print(f"\n[codex-worker] session_id={session_match.group(1)}")
+
+        return exit_code
+    finally:
+        last_msg_path.unlink(missing_ok=True)
+        status_note = (
+            f"GPT 完成后端任务：{args.task_label}"
+            if exit_code == 0
+            else f"GPT 后端任务退出 (code={exit_code})：{args.task_label}"
+        )
+        _set_gpt_state("idle", "", None, event_msg=status_note)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

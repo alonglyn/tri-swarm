@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-tier read-only Codex code review gate reading fixed-tier config."""
+"""Two-tier read-only Codex code review gate reading fixed-tier config per session."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from pathlib import Path
 from tri_swarm_common import (
     append_event,
     discover_codex_binary,
-    mutate_state,
+    mutate_session,
+    new_session_id,
+    normalize_workspace,
     now_ts,
+    resolve_session_id,
     resolve_tier_config,
 )
 
@@ -53,6 +56,8 @@ Then list:
 
 
 def _update_review_state(
+    session_id: str,
+    workdir: Path,
     working: bool,
     round_num: int,
     pid: int | None,
@@ -84,13 +89,14 @@ def _update_review_state(
             rev["status"] = "active"
             if st.get("status") == "idle":
                 st["status"] = "running"
+                st["startedAt"] = st.get("startedAt") or ts
 
         if event_msg:
             append_event(st, "gpt", event_msg, stage="review")
         return st
 
     try:
-        mutate_state(_mutate)
+        mutate_session(session_id, _mutate, workspace=normalize_workspace(str(workdir)))
     except Exception:
         pass
 
@@ -101,6 +107,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Run Codex read-only review gate (max 2 rounds, two-tier severity)",
     )
     parser.add_argument("--round", dest="round_num", type=int, default=1, help="Review round (1 or 2)")
+    parser.add_argument("--session", dest="swarm_session", help="Target TriSwarm session ID")
     scope_group = parser.add_mutually_exclusive_group()
     scope_group.add_argument("--base", dest="base_branch", help="Compare against base branch")
     scope_group.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes only")
@@ -128,6 +135,12 @@ def main(argv: list[str] | None = None) -> int:
     if not workdir.is_dir():
         print(f"Error: workdir does not exist: {workdir}", file=sys.stderr)
         return 2
+
+    resolved_sid = resolve_session_id(
+        explicit_id=args.swarm_session,
+        workspace=str(workdir),
+        allow_fallback_latest=False,
+    )
 
     tier_cfg = resolve_tier_config()
     role_spec = tier_cfg["roles"]["reviewer"]
@@ -167,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "tier": tier_cfg["tier"],
             "role": "reviewer",
+            "session_id": resolved_sid,
             "round": args.round_num,
             "max_rounds": MAX_REVIEW_ROUNDS,
             "codex_bin": codex_bin,
@@ -179,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    active_sid = resolved_sid or new_session_id()
     proc: subprocess.Popen[str] | None = None
     exit_code = 1
     verdict_pass = False
@@ -192,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
             text=True,
         )
         _update_review_state(
+            session_id=active_sid,
+            workdir=workdir,
             working=True,
             round_num=args.round_num,
             pid=proc.pid,
@@ -222,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         last_msg_path.unlink(missing_ok=True)
         if exit_code == 0 and verdict_pass:
             _update_review_state(
+                session_id=active_sid,
+                workdir=workdir,
                 working=False,
                 round_num=args.round_num,
                 pid=None,
@@ -231,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif verdict_block:
             _update_review_state(
+                session_id=active_sid,
+                workdir=workdir,
                 working=False,
                 round_num=args.round_num,
                 pid=None,
@@ -240,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             _update_review_state(
+                session_id=active_sid,
+                workdir=workdir,
                 working=False,
                 round_num=args.round_num,
                 pid=None,

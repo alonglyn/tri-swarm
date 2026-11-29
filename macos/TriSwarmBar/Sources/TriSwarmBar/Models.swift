@@ -188,12 +188,14 @@ struct UserConfig: Codable, Equatable, Sendable {
     static let `default` = UserConfig(activeTier: .max, codexBin: "")
 }
 
-struct SwarmState: Codable, Equatable, Sendable {
+struct SwarmState: Codable, Equatable, Identifiable, Sendable {
     var version: Int
     var sessionId: String
     var title: String
     var status: SwarmRunStatus
     var tier: Tier
+    var workspacePath: String?
+    var conversationIds: [String]?
     var currentStage: WorkflowStage
     var stages: [String: StageInfo]
     var workers: [String: WorkerInfo]
@@ -201,7 +203,13 @@ struct SwarmState: Codable, Equatable, Sendable {
     var startedAt: Double
     var updatedAt: Double
 
-    static func idle(tier: Tier = .max) -> SwarmState {
+    var id: String { sessionId.isEmpty ? "idle" : sessionId }
+
+    var isActive: Bool {
+        status == .running || status == .waitingApproval || status == .blocked
+    }
+
+    static func idle(tier: Tier = .max, sessionId: String = "") -> SwarmState {
         var stageMap: [String: StageInfo] = [:]
         for stage in WorkflowStage.allCases {
             stageMap[stage.rawValue] = StageInfo.empty(isReview: stage == .review)
@@ -212,10 +220,12 @@ struct SwarmState: Codable, Equatable, Sendable {
         }
         return SwarmState(
             version: 1,
-            sessionId: "",
+            sessionId: sessionId,
             title: "TriSwarm",
             status: .idle,
             tier: tier,
+            workspacePath: nil,
+            conversationIds: [],
             currentStage: .intake,
             stages: stageMap,
             workers: workerMap,
@@ -256,5 +266,10 @@ struct SwarmState: Codable, Equatable, Sendable {
 
     var anyWorkerActive: Bool {
         ModelBrand.allCases.contains { workerInfo(for: $0).state == .working }
+    }
+
+    var workspaceName: String {
+        guard let ws = workspacePath, !ws.isEmpty else { return "" }
+        return URL(fileURLWithPath: ws).lastPathComponent
     }
 }

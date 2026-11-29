@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Sandboxed Codex backend worker wrapper reading fixed-tier config and reporting HUD state."""
+"""Sandboxed Codex backend worker wrapper reading fixed-tier config and reporting per-session HUD state."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -15,8 +14,11 @@ from pathlib import Path
 from tri_swarm_common import (
     append_event,
     discover_codex_binary,
-    mutate_state,
+    mutate_session,
+    new_session_id,
+    normalize_workspace,
     now_ts,
+    resolve_session_id,
     resolve_tier_config,
 )
 
@@ -62,9 +64,20 @@ def build_codex_cmd(
     ]
 
 
-def _set_gpt_state(state_val: str, task_label: str, pid: int | None, event_msg: str | None = None) -> None:
+def _set_gpt_state(
+    session_id: str,
+    workdir: Path,
+    state_val: str,
+    task_label: str,
+    pid: int | None,
+    event_msg: str | None = None,
+) -> None:
     def _mutate(st):
         ts = now_ts()
+        if st.get("status") == "idle" and state_val == "working":
+            st["status"] = "running"
+            st["startedAt"] = st.get("startedAt") or ts
+            st["title"] = st.get("title") or task_label
         w = st["workers"]["gpt"]
         w["state"] = state_val
         w["role"] = "后端主力"
@@ -77,7 +90,7 @@ def _set_gpt_state(state_val: str, task_label: str, pid: int | None, event_msg: 
         return st
 
     try:
-        mutate_state(_mutate)
+        mutate_session(session_id, _mutate, workspace=normalize_workspace(str(workdir)))
     except Exception:
         pass
 
@@ -88,6 +101,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Run Codex backend worker using the active TriSwarm fixed tier",
     )
     parser.add_argument("--resume", dest="resume_session", help="Resume an existing Codex session ID")
+    parser.add_argument("--session", dest="swarm_session", help="Target TriSwarm session ID")
     parser.add_argument("--task-label", default="后端模块实现", help="Short task label for TriSwarmBar HUD")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved command JSON without executing")
     parser.add_argument("workdir", help="Target worktree or workspace directory")
@@ -101,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
     if not workdir.is_dir():
         print(f"Error: workdir does not exist: {workdir}", file=sys.stderr)
         return 2
+
+    resolved_sid = resolve_session_id(
+        explicit_id=args.swarm_session,
+        workspace=str(workdir),
+        allow_fallback_latest=False,
+    )
 
     tier_cfg = resolve_tier_config()
     role_spec = tier_cfg["roles"]["backend"]
@@ -133,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "tier": tier_cfg["tier"],
             "role": "backend",
+            "session_id": resolved_sid,
             "codex_bin": codex_bin,
             "model": model,
             "reasoning_effort": effort,
@@ -143,18 +164,20 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    active_sid = resolved_sid or new_session_id()
     proc: subprocess.Popen[str] | None = None
     exit_code = 1
     try:
-        cwd = str(workdir)
         proc = subprocess.Popen(
             cmd,
-            cwd=cwd,
+            cwd=str(workdir),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
         )
         _set_gpt_state(
+            active_sid,
+            workdir,
             "working",
             args.task_label,
             proc.pid,
@@ -189,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
             if exit_code == 0
             else f"GPT 后端任务退出 (code={exit_code})：{args.task_label}"
         )
-        _set_gpt_state("idle", "", None, event_msg=status_note)
+        _set_gpt_state(active_sid, workdir, "idle", "", None, event_msg=status_note)
 
 
 if __name__ == "__main__":

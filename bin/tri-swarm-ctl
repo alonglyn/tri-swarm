@@ -11,11 +11,11 @@ from tri_swarm_common import (
     VALID_TIERS,
     codex_auth_exists,
     discover_codex_binary,
+    list_sessions,
     load_user_config,
-    mutate_state,
     resolve_tier_config,
     save_user_config,
-    state_file_path,
+    sessions_dir_path,
     user_config_path,
 )
 
@@ -24,6 +24,8 @@ def cmd_show(as_json: bool) -> int:
     cfg = load_user_config()
     resolved = resolve_tier_config(cfg["active_tier"])
     codex_bin = discover_codex_binary()
+    all_sessions = list_sessions(active_only=False)
+    active_sessions = list_sessions(active_only=True)
     payload = {
         "active_tier": cfg["active_tier"],
         "label": resolved["label"],
@@ -31,7 +33,9 @@ def cmd_show(as_json: bool) -> int:
         "requires_claude_quota": resolved["requires_claude_quota"],
         "requires_codex": resolved["requires_codex"],
         "config_path": str(user_config_path()),
-        "state_path": str(state_file_path()),
+        "sessions_dir": str(sessions_dir_path()),
+        "session_count": len(all_sessions),
+        "active_session_count": len(active_sessions),
         "codex_bin": codex_bin,
         "codex_available": codex_bin is not None,
         "codex_auth_present": codex_auth_exists(),
@@ -42,6 +46,7 @@ def cmd_show(as_json: bool) -> int:
     else:
         print(f"Active Tier : {payload['active_tier']} ({payload['label']})")
         print(f"Config File : {payload['config_path']}")
+        print(f"Sessions Dir: {payload['sessions_dir']} (active={payload['active_session_count']}, total={payload['session_count']})")
         print(f"Codex CLI   : {codex_bin or 'NOT FOUND'}")
         print(f"Codex Auth  : {'OK' if payload['codex_auth_present'] else 'MISSING (~/.codex/auth.json)'}")
         print(f"Claude Quota: {'Required (AGY)' if payload['requires_claude_quota'] else 'Not required (Mid tier uses Carbon)'}")
@@ -62,11 +67,6 @@ def cmd_tier_set(tier: str) -> int:
         print(f"Error: invalid tier '{tier}'. Allowed: {', '.join(VALID_TIERS)}", file=sys.stderr)
         return 2
     save_user_config(tier)
-    if state_file_path().is_file():
-        def _sync(state):
-            state["tier"] = tier
-            return state
-        mutate_state(_sync)
     resolved = resolve_tier_config(tier)
     print(f"Switched TriSwarm tier to '{tier}' ({resolved['label']}).")
     return 0

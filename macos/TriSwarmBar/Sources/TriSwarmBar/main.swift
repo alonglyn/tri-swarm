@@ -10,8 +10,11 @@ private func runSelfCheck() -> Int32 {
         "active_tier": store.activeTier.rawValue,
         "active_tier_label": store.activeTier.label,
         "floating_visible_default": store.isFloatingVisible,
-        "state_status": store.state.status.rawValue,
-        "state_path": store.stateFileURL.path,
+        "session_count": store.sessions.count,
+        "active_session_count": store.activeSessionCount,
+        "displayed_session_id": store.displayedSession.sessionId,
+        "state_status": store.displayedSession.status.rawValue,
+        "sessions_dir": store.sessionsDirURL.path,
         "config_path": store.configFileURL.path,
         "brands": ModelBrand.allCases.map { $0.displayName }
     ]

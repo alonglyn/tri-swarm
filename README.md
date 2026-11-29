@@ -1,6 +1,6 @@
 # TriSwarm — AGY 三模型协同交付工作流与 macOS 顶栏插件
 
-基于 **Antigravity (AGY) 原生 `/swarm`** 构建的三模型协同交付仓库，将「**Gemini 主控与文案顾问 + Claude 独立方案与前端审美 + Codex GPT 后端主力与双轮代码审查**」的协作模式封装为可直接安装的 AGY 插件与 macOS 原生顶栏状态面板。
+基于 **Antigravity (AGY) 原生 `/swarm`** 构建的三模型协同交付仓库，将「**Gemini 主控与文案顾问 + Claude 独立方案与前端审美 + Codex GPT 后端主力与双轮代码审查**」的协作模式封装为可直接安装的 AGY 插件与 macOS 原生顶栏状态面板，并支持**多会话并发隔离**。
 
 ## 固定双档方案（默认最高档，需手动切换）
 
@@ -35,17 +35,32 @@
 
 ---
 
+## 多会话并发隔离机制
+
+- 每个 `/tri-swarm` 会话独立持久化在 `~/.tri-swarm/sessions/<sessionId>.json`（配合独立文件锁），彻底避免多会话互相覆盖进度或熄灭彼此的模型状态灯。
+- AGY 生命周期 Hooks 按 `conversationId` 与工作目录精准路由到所属会话；CLI 通过 `--session <sessionId>`（或环境变量 `TRI_SWARM_SESSION`）绑定当前会话。
+- 常用多会话管理命令：
+
+```bash
+tri-swarm-state list            # 查看所有活跃与近期会话
+tri-swarm-state list --active-only
+tri-swarm-state prune           # 清理已完成的会话（保留运行中会话）
+tri-swarm-state delete <id>     # 删除指定会话
+```
+
+---
+
 ## 仓库结构
 
 - `config/tiers.json`：最高档 / 中档固定模型配置
 - `bin/`：
   - `tri-swarm-ctl`：档位查看/手动切换、依赖与额度预检、角色解析
-  - `tri-swarm-state`：管理 `~/.tri-swarm/state.json` 工作流进度与三模型状态
+  - `tri-swarm-state`：按会话隔离管理 `~/.tri-swarm/sessions/<id>.json` 工作流进度与三模型状态
   - `codex-worker`：带工作树沙盒（`workspace-write`）与遥测的 Codex 后端派活器
   - `codex-review`：带只读沙盒（`read-only`）、两级严重度与两轮上限的 Codex 审查门禁
-- `plugin/tri-swarm/`：AGY 插件包（含 `/tri-swarm` Skill 与非阻塞生命周期遥测 Hooks）
+- `plugin/tri-swarm/`：AGY 插件包（含 `/tri-swarm` Skill 与按会话路由的生命周期遥测 Hooks）
 - `.agents/plugins.json`：在本仓库内打开 AGY 时自动发现 `plugin/tri-swarm`
-- `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板
+- `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板（支持多会话切换）
 - `scripts/`：`build-macos.sh`、`install.sh`、`uninstall.sh`、`test.sh`
 
 ---
@@ -71,19 +86,19 @@ open ~/Applications/TriSwarmBar.app
 可通过顶栏 `TriSwarmBar` 面板直接点击 **最高档 / 中档**，或使用 CLI：
 
 ```bash
-tri-swarm-ctl show           # 查看当前档位、模型映射与 Codex 状态
+tri-swarm-ctl show           # 查看当前档位、模型映射与会话统计
 tri-swarm-ctl tier set mid   # 手动切换至中档
 tri-swarm-ctl tier set max   # 手动切换回最高档
 ```
 
 ### 3. 在 AGY 中调用
 
-在 Antigravity 中直接输入 `/tri-swarm <你的需求>` 启动协同交付。
+在 Antigravity 中直接输入 `/tri-swarm <你的需求>` 启动协同交付。可同时在多个窗口或工作区中并发开启多个 `/tri-swarm` 会话。
 
 ### 4. macOS 顶栏插件（`TriSwarmBar`）
 
-- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方展示 **Gemini / Claude / GPT** 三个模型图标，对应 Worker 工作时即时点亮发光。
-- **展开完整面板**：点击菜单栏图标或悬浮窗右上角展开按钮，可查看 6 阶段明细、三模型当前任务、最近动态、手动切换档位，也可点击「演示预览」直观体验全部节点与图标点亮效果。
+- **默认精简模式悬浮窗**：启动后默认悬浮于屏幕右上角，顶部实时点亮「方案 → 设计 → 开发 → 审查 → 交付」流程节点，下方展示 **Gemini / Claude / GPT** 三个模型图标，对应 Worker 工作时即时点亮发光；存在多个会话时，右上角会显示 `‹ 1/2 ›` 切换胶囊方便快速切换查看。
+- **展开完整面板**：点击菜单栏图标（并发多个活跃会话时图标旁会显示活跃数量）或悬浮窗展开按钮，可查看所有活跃与近期会话列表、切换或钉住目标会话、查看 6 阶段明细、三模型当前任务、最近动态、手动切换档位，也可点击「演示预览」同时体验双会话并行点亮效果。
 
 ### 5. 运行测试套件
 

@@ -7,15 +7,19 @@ struct FloatingHUDView: View {
 
     @State private var pulse = false
 
+    private var session: SwarmState {
+        store.displayedSession
+    }
+
     private var headerTitle: String {
-        if store.state.status == .idle {
+        if session.status == .idle {
             return "TriSwarm · 待命"
         }
-        return store.state.title.isEmpty ? "TriSwarm" : store.state.title
+        return session.title.isEmpty ? "TriSwarm" : session.title
     }
 
     private var statusDotColor: Color {
-        switch store.state.status {
+        switch session.status {
         case .idle: return Color.white.opacity(0.35)
         case .running: return Color(red: 0.20, green: 0.85, blue: 0.65)
         case .waitingApproval: return Color(red: 0.98, green: 0.72, blue: 0.24)
@@ -26,12 +30,12 @@ struct FloatingHUDView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Top bar: title, status, tier pill, actions
+            // Top bar: status dot, title, optional multi-session switcher, tier pill, actions
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 7, height: 7)
-                    .shadow(color: store.state.status == .idle ? .clear : statusDotColor.opacity(0.85), radius: 4)
+                    .shadow(color: session.status == .idle ? .clear : statusDotColor.opacity(0.85), radius: 4)
 
                 Text(headerTitle)
                     .font(.system(size: 11.5, weight: .semibold))
@@ -41,10 +45,44 @@ struct FloatingHUDView: View {
 
                 Spacer(minLength: 4)
 
-                Text(store.activeTier.shortLabel)
+                if store.sessions.count > 1, let idx = store.currentSessionIndex {
+                    HStack(spacing: 2) {
+                        Button(action: { store.selectPreviousSession() }) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.8))
+                                .frame(width: 14, height: 16)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(idx + 1)/\(store.sessions.count)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.9))
+
+                        if store.otherActiveSessionCount > 0 {
+                            Circle()
+                                .fill(Color(red: 0.20, green: 0.85, blue: 0.65))
+                                .frame(width: 4.5, height: 4.5)
+                        }
+
+                        Button(action: { store.selectNextSession() }) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.8))
+                                .frame(width: 14, height: 16)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.white.opacity(0.11)))
+                    .help("切换会话（当前共 \(store.sessions.count) 个会话，\(store.activeSessionCount) 个协同中）")
+                }
+
+                Text(session.status == .idle ? store.activeTier.shortLabel : session.tier.shortLabel)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(
-                        store.activeTier == .max
+                        (session.status == .idle ? store.activeTier : session.tier) == .max
                             ? Color(red: 0.99, green: 0.78, blue: 0.36)
                             : Color(red: 0.45, green: 0.80, blue: 1.0)
                     )
@@ -77,7 +115,7 @@ struct FloatingHUDView: View {
             HStack(spacing: 0) {
                 let nodes = CompactStageNode.allCases
                 ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
-                    let nodeStatus = store.state.compactStatus(for: node)
+                    let nodeStatus = session.compactStatus(for: node)
                     CompactStageNodeView(title: node.shortTitle, status: nodeStatus, pulse: pulse)
 
                     if index < nodes.count - 1 {
@@ -109,7 +147,7 @@ struct FloatingHUDView: View {
                 ForEach(ModelBrand.allCases) { brand in
                     CompactModelPill(
                         brand: brand,
-                        activity: store.state.workerInfo(for: brand).state,
+                        activity: session.workerInfo(for: brand).state,
                         compactPulse: pulse
                     )
                 }
@@ -117,7 +155,7 @@ struct FloatingHUDView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .frame(width: 306)
+        .frame(width: 318)
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)

@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Shared configuration, discovery, locking, and state utilities for TriSwarm."""
+"""Shared configuration, discovery, per-session locking, and state utilities for TriSwarm."""
 
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 STAGE_ORDER = ("intake", "plan", "design", "dev", "review", "verify")
 VALID_TIERS = ("max", "mid")
 VALID_BRANDS = ("gemini", "claude", "gpt")
 VALID_WORKER_STATES = ("idle", "working", "waiting")
 VALID_STAGE_STATES = ("pending", "active", "done", "blocked")
+ACTIVE_STATUSES = ("running", "waiting_approval", "blocked")
 MAX_EVENTS = 40
 
 DEFAULT_CODEX_CANDIDATES = (
@@ -49,16 +51,47 @@ def user_config_path() -> Path:
 
 
 def state_dir_path() -> Path:
-    """Return the runtime state directory."""
+    """Return the runtime state root directory."""
     env_dir = os.environ.get("TRI_SWARM_STATE_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
     return Path.home() / ".tri-swarm"
 
 
-def state_file_path() -> Path:
-    """Return the runtime state JSON path."""
+def legacy_state_file_path() -> Path:
+    """Return legacy single-session state.json path."""
     return state_dir_path() / "state.json"
+
+
+def sessions_dir_path() -> Path:
+    """Return the per-session JSON directory (~/.tri-swarm/sessions)."""
+    return state_dir_path() / "sessions"
+
+
+def sanitize_session_id(session_id: str) -> str:
+    """Sanitize a session ID into a safe single filename stem."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (session_id or "").strip())
+    return cleaned or new_session_id()
+
+
+def session_file_path(session_id: str) -> Path:
+    """Return the JSON path for a specific session."""
+    return sessions_dir_path() / f"{sanitize_session_id(session_id)}.json"
+
+
+def session_lock_path(session_id: str) -> Path:
+    """Return the lockfile path for a specific session."""
+    return sessions_dir_path() / f"{sanitize_session_id(session_id)}.lock"
+
+
+def normalize_workspace(path: Optional[str]) -> str:
+    """Normalize a workspace path for reliable matching across symlinks/trailing slashes."""
+    if not path:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(path))
+    except Exception:
+        return os.path.abspath(os.path.expanduser(path))
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -167,7 +200,11 @@ def now_ts() -> float:
     return round(time.time(), 3)
 
 
-def make_default_state(tier: Optional[str] = None) -> Dict[str, Any]:
+def make_default_state(
+    tier: Optional[str] = None,
+    session_id: str = "",
+    workspace: str = "",
+) -> Dict[str, Any]:
     """Create a fresh idle state dictionary matching TriSwarmBar's schema."""
     active_tier = tier or load_user_config()["active_tier"]
     ts = now_ts()
@@ -181,10 +218,12 @@ def make_default_state(tier: Optional[str] = None) -> Dict[str, Any]:
 
     return {
         "version": 1,
-        "sessionId": "",
+        "sessionId": session_id,
         "title": "TriSwarm",
         "status": "idle",
         "tier": active_tier,
+        "workspacePath": normalize_workspace(workspace),
+        "conversationIds": [],
         "currentStage": "intake",
         "stages": stages,
         "workers": {
@@ -221,11 +260,11 @@ def make_default_state(tier: Optional[str] = None) -> Dict[str, Any]:
 
 
 @contextmanager
-def state_lock() -> Iterator[None]:
-    """Exclusive flock protecting concurrent reads/writes of state.json."""
-    sdir = state_dir_path()
+def session_lock(session_id: str) -> Iterator[None]:
+    """Exclusive flock protecting concurrent reads/writes of a single session JSON."""
+    sdir = sessions_dir_path()
     sdir.mkdir(parents=True, exist_ok=True)
-    lock_path = sdir / "state.lock"
+    lock_path = session_lock_path(session_id)
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
@@ -234,19 +273,125 @@ def state_lock() -> Iterator[None]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def read_state_unlocked() -> Dict[str, Any]:
-    """Read state.json or synthesize a default idle state if absent/corrupt."""
-    path = state_file_path()
+def read_session_unlocked(
+    session_id: str,
+    tier: Optional[str] = None,
+    workspace: str = "",
+) -> Dict[str, Any]:
+    """Read a session JSON file or synthesize a default state if absent/corrupt."""
+    path = session_file_path(session_id)
     if not path.is_file():
-        return make_default_state()
+        return make_default_state(tier=tier, session_id=session_id, workspace=workspace)
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, dict) or "stages" not in data or "workers" not in data:
-            return make_default_state()
+            return make_default_state(tier=tier, session_id=session_id, workspace=workspace)
+        data.setdefault("sessionId", session_id)
+        data.setdefault("workspacePath", normalize_workspace(workspace))
+        data.setdefault("conversationIds", [])
+        data.setdefault("roster", {})
+        data.setdefault("events", [])
         return data
     except Exception:
-        return make_default_state()
+        return make_default_state(tier=tier, session_id=session_id, workspace=workspace)
+
+
+def list_sessions(active_only: bool = False) -> List[Dict[str, Any]]:
+    """List all persisted sessions sorted by active status first, then updatedAt desc."""
+    sdir = sessions_dir_path()
+    items: List[Dict[str, Any]] = []
+    if sdir.is_dir():
+        for entry in sdir.glob("*.json"):
+            try:
+                with open(entry, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if isinstance(data, dict) and "stages" in data and "workers" in data:
+                    if not data.get("sessionId"):
+                        data["sessionId"] = entry.stem
+                    data.setdefault("workspacePath", "")
+                    data.setdefault("conversationIds", [])
+                    if active_only and data.get("status") not in ACTIVE_STATUSES:
+                        continue
+                    items.append(data)
+            except Exception:
+                continue
+
+    items.sort(
+        key=lambda s: (
+            1 if s.get("status") in ACTIVE_STATUSES else 0,
+            float(s.get("updatedAt") or 0),
+        ),
+        reverse=True,
+    )
+    return items
+
+
+def _workspace_match_score(session_ws: str, target_ws: str) -> int:
+    """Return >0 when two normalized workspace paths match (exact scores highest)."""
+    if not session_ws or not target_ws:
+        return 0
+    if session_ws == target_ws:
+        return 10_000 + len(session_ws)
+    if target_ws.startswith(session_ws.rstrip("/") + "/"):
+        return 5_000 + len(session_ws)
+    if session_ws.startswith(target_ws.rstrip("/") + "/"):
+        return 1_000 + len(target_ws)
+    return 0
+
+
+def resolve_session_id(
+    explicit_id: Optional[str] = None,
+    workspace: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    allow_ambiguous_workspace: bool = True,
+    allow_fallback_latest: bool = True,
+) -> Optional[str]:
+    """Resolve target session ID from explicit ID, conversationId, workspace, or active list."""
+    env_sid = os.environ.get("TRI_SWARM_SESSION", "").strip()
+    if explicit_id:
+        return sanitize_session_id(explicit_id)
+    if env_sid:
+        return sanitize_session_id(env_sid)
+
+    sessions = list_sessions(active_only=False)
+    if not sessions:
+        return None
+
+    if conversation_id:
+        for sess in sessions:
+            if conversation_id in (sess.get("conversationIds") or []):
+                return sess["sessionId"]
+            roster = sess.get("roster") or {}
+            for meta in roster.values():
+                if isinstance(meta, dict) and meta.get("conversationId") == conversation_id:
+                    return sess["sessionId"]
+
+    active = [s for s in sessions if s.get("status") in ACTIVE_STATUSES]
+    norm_ws = normalize_workspace(workspace) if workspace else ""
+    if norm_ws and active:
+        scored = []
+        for sess in active:
+            score = _workspace_match_score(normalize_workspace(sess.get("workspacePath")), norm_ws)
+            if score > 0:
+                scored.append((score, float(sess.get("updatedAt") or 0), sess["sessionId"]))
+        if scored:
+            scored.sort(reverse=True)
+            top_score = scored[0][0]
+            top_matches = [item for item in scored if item[0] == top_score]
+            if len(top_matches) > 1 and not allow_ambiguous_workspace:
+                return None
+            return scored[0][2]
+
+    if len(active) == 1:
+        return active[0]["sessionId"]
+
+    if allow_fallback_latest:
+        if active:
+            return active[0]["sessionId"]
+        return sessions[0]["sessionId"]
+
+    return None
 
 
 def append_event(state: Dict[str, Any], brand: str, message: str, stage: str = "") -> None:
@@ -264,16 +409,60 @@ def append_event(state: Dict[str, Any], brand: str, message: str, stage: str = "
         state["events"] = events[-MAX_EVENTS:]
 
 
-def mutate_state(mutator) -> Dict[str, Any]:
-    """Lock, load, mutate, and atomically persist state.json."""
-    with state_lock():
-        state = read_state_unlocked()
+def bind_conversation_id(state: Dict[str, Any], conversation_id: Optional[str]) -> None:
+    """Bind an AGY conversationId to a session without duplicates."""
+    if not conversation_id:
+        return
+    cids = state.setdefault("conversationIds", [])
+    if conversation_id not in cids:
+        cids.append(conversation_id)
+
+
+def mutate_session(
+    session_id: str,
+    mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    tier: Optional[str] = None,
+    workspace: str = "",
+) -> Dict[str, Any]:
+    """Lock, load, mutate, and atomically persist a specific session JSON."""
+    sid = sanitize_session_id(session_id)
+    with session_lock(sid):
+        state = read_session_unlocked(sid, tier=tier, workspace=workspace)
         updated = mutator(state)
         if updated is None:
             updated = state
+        updated["sessionId"] = sid
+        if workspace and not updated.get("workspacePath"):
+            updated["workspacePath"] = normalize_workspace(workspace)
         updated["updatedAt"] = now_ts()
-        atomic_write_json(state_file_path(), updated)
+        atomic_write_json(session_file_path(sid), updated)
         return updated
+
+
+def delete_session(session_id: str) -> bool:
+    """Remove a session JSON and its lockfile."""
+    sid = sanitize_session_id(session_id)
+    removed = False
+    for p in (session_file_path(sid), session_lock_path(sid)):
+        if p.exists():
+            p.unlink()
+            if p.suffix == ".json":
+                removed = True
+    return removed
+
+
+def prune_sessions(keep_active: bool = True) -> List[str]:
+    """Delete inactive/completed sessions (or all sessions if keep_active=False)."""
+    removed_ids: List[str] = []
+    for sess in list_sessions(active_only=False):
+        if keep_active and sess.get("status") in ACTIVE_STATUSES:
+            continue
+        sid = sess.get("sessionId")
+        if sid and delete_session(sid):
+            removed_ids.append(sid)
+    if not keep_active and legacy_state_file_path().exists():
+        legacy_state_file_path().unlink(missing_ok=True)
+    return removed_ids
 
 
 def infer_brand(worker_name: str = "", model_name: str = "", tier: Optional[str] = None) -> str:

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Runtime state manager for TriSwarm HUD and menu bar panel (~/.tri-swarm/state.json)."""
+"""Multi-session runtime state CLI for TriSwarm HUD and menu bar panel."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from tri_swarm_common import (
@@ -14,31 +15,66 @@ from tri_swarm_common import (
     VALID_TIERS,
     VALID_WORKER_STATES,
     append_event,
+    bind_conversation_id,
+    delete_session,
+    list_sessions,
     load_user_config,
     make_default_state,
-    mutate_state,
+    mutate_session,
     new_session_id,
+    normalize_workspace,
     now_ts,
-    read_state_unlocked,
-    state_lock,
+    prune_sessions,
+    read_session_unlocked,
+    resolve_session_id,
+    session_file_path,
+    session_lock,
 )
 
 
-def cmd_start(title: str, tier: str | None, session_id: str | None) -> int:
+def _ensure_session_id(
+    explicit_sid: str | None,
+    workspace: str | None,
+    create_title: str | None = None,
+) -> str:
+    sid = resolve_session_id(explicit_id=explicit_sid, workspace=workspace)
+    if sid:
+        return sid
+    sid = new_session_id()
+    if create_title:
+        ws = normalize_workspace(workspace or os.getcwd())
+        def _init(st):
+            st["title"] = create_title
+            st["workspacePath"] = ws
+            st["status"] = "running"
+            st["startedAt"] = st.get("startedAt") or now_ts()
+            return st
+        mutate_session(sid, _init, workspace=ws)
+    return sid
+
+
+def cmd_start(
+    title: str,
+    tier: str | None,
+    session_id: str | None,
+    workspace: str | None,
+    conversation_id: str | None,
+) -> int:
     active_tier = tier or load_user_config()["active_tier"]
     if active_tier not in VALID_TIERS:
         print(f"Error: invalid tier '{active_tier}'", file=sys.stderr)
         return 2
     sid = session_id or new_session_id()
+    ws = normalize_workspace(workspace or os.getcwd())
 
     def _start(_state):
         ts = now_ts()
-        st = make_default_state(tier=active_tier)
-        st["sessionId"] = sid
+        st = make_default_state(tier=active_tier, session_id=sid, workspace=ws)
         st["title"] = title
         st["status"] = "running"
         st["currentStage"] = "intake"
         st["startedAt"] = ts
+        bind_conversation_id(st, conversation_id)
         st["stages"]["intake"]["status"] = "active"
         st["stages"]["intake"]["detail"] = "理解需求与代码库"
         st["stages"]["intake"]["updatedAt"] = ts
@@ -50,7 +86,7 @@ def cmd_start(title: str, tier: str | None, session_id: str | None) -> int:
         append_event(st, "gemini", f"启动协作任务：{title}", stage="intake")
         return st
 
-    updated = mutate_state(_start)
+    updated = mutate_session(sid, _start, tier=active_tier, workspace=ws)
     print(json.dumps(updated, ensure_ascii=False))
     return 0
 
@@ -61,6 +97,8 @@ def cmd_stage(
     detail: str | None,
     round_num: int | None,
     waiting_approval: bool,
+    session_id: str | None,
+    workspace: str | None,
 ) -> int:
     if stage not in STAGE_ORDER:
         print(f"Error: unknown stage '{stage}'", file=sys.stderr)
@@ -68,6 +106,9 @@ def cmd_stage(
     if status not in VALID_STAGE_STATES:
         print(f"Error: unknown stage status '{status}'", file=sys.stderr)
         return 2
+
+    ws = normalize_workspace(workspace or os.getcwd())
+    sid = _ensure_session_id(session_id, ws, create_title="TriSwarm")
 
     def _update(st):
         ts = now_ts()
@@ -102,7 +143,7 @@ def cmd_stage(
         append_event(st, "system", msg, stage=stage)
         return st
 
-    updated = mutate_state(_update)
+    updated = mutate_session(sid, _update, workspace=ws)
     print(json.dumps(updated, ensure_ascii=False))
     return 0
 
@@ -114,6 +155,8 @@ def cmd_worker(
     task: str | None,
     worker_name: str | None,
     pid: int | None,
+    session_id: str | None,
+    workspace: str | None,
 ) -> int:
     if brand not in VALID_BRANDS:
         print(f"Error: unknown brand '{brand}'", file=sys.stderr)
@@ -121,6 +164,9 @@ def cmd_worker(
     if worker_state not in VALID_WORKER_STATES:
         print(f"Error: unknown worker state '{worker_state}'", file=sys.stderr)
         return 2
+
+    ws = normalize_workspace(workspace or os.getcwd())
+    sid = _ensure_session_id(session_id, ws, create_title="TriSwarm")
 
     def _update(st):
         ts = now_ts()
@@ -150,22 +196,37 @@ def cmd_worker(
             append_event(st, brand, f"{brand.upper()} 开始: {desc}", stage=st.get("currentStage", ""))
         return st
 
-    updated = mutate_state(_update)
+    updated = mutate_session(sid, _update, workspace=ws)
     print(json.dumps(updated, ensure_ascii=False))
     return 0
 
 
-def cmd_event(brand: str, stage: str | None, message: str) -> int:
+def cmd_event(
+    brand: str,
+    stage: str | None,
+    message: str,
+    session_id: str | None,
+    workspace: str | None,
+) -> int:
+    ws = normalize_workspace(workspace or os.getcwd())
+    sid = _ensure_session_id(session_id, ws, create_title="TriSwarm")
+
     def _append(st):
         append_event(st, brand, message, stage=stage or st.get("currentStage", ""))
         return st
 
-    updated = mutate_state(_append)
+    updated = mutate_session(sid, _append, workspace=ws)
     print(json.dumps(updated, ensure_ascii=False))
     return 0
 
 
-def cmd_finish(summary: str | None) -> int:
+def cmd_finish(summary: str | None, session_id: str | None, workspace: str | None) -> int:
+    ws = normalize_workspace(workspace or os.getcwd())
+    sid = resolve_session_id(explicit_id=session_id, workspace=ws)
+    if not sid:
+        print(json.dumps(make_default_state(), ensure_ascii=False))
+        return 0
+
     def _finish(st):
         ts = now_ts()
         for name in STAGE_ORDER:
@@ -181,35 +242,73 @@ def cmd_finish(summary: str | None) -> int:
         append_event(st, "gemini", summary or "协作交付完成", stage="verify")
         return st
 
-    updated = mutate_state(_finish)
+    updated = mutate_session(sid, _finish, workspace=ws)
     print(json.dumps(updated, ensure_ascii=False))
     return 0
 
 
-def cmd_reset() -> int:
-    def _reset(_st):
-        return make_default_state()
-
-    updated = mutate_state(_reset)
-    print(json.dumps(updated, ensure_ascii=False))
-    return 0
-
-
-def cmd_show() -> int:
-    with state_lock():
-        st = read_state_unlocked()
+def cmd_show(session_id: str | None, workspace: str | None) -> int:
+    sid = resolve_session_id(explicit_id=session_id, workspace=workspace)
+    if not sid or not session_file_path(sid).is_file():
+        print(json.dumps(make_default_state(), ensure_ascii=False, indent=2))
+        return 0
+    with session_lock(sid):
+        st = read_session_unlocked(sid)
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0
 
 
+def cmd_list(active_only: bool, as_json: bool) -> int:
+    sessions = list_sessions(active_only=active_only)
+    if as_json:
+        print(json.dumps(sessions, ensure_ascii=False, indent=2))
+        return 0
+    if not sessions:
+        print("No sessions recorded.")
+        return 0
+    for s in sessions:
+        active_brands = [b for b in VALID_BRANDS if s["workers"].get(b, {}).get("state") == "working"]
+        brands_str = ",".join(active_brands) if active_brands else "-"
+        print(
+            f"{s['sessionId']:12s} | {s.get('status','idle'):16s} | "
+            f"{s.get('tier','max'):3s} | {s.get('currentStage',''):6s} | "
+            f"active=[{brands_str}] | {s.get('title','')}"
+        )
+    return 0
+
+
+def cmd_delete(session_id: str) -> int:
+    removed = delete_session(session_id)
+    print(json.dumps({"deleted": removed, "sessionId": session_id}))
+    return 0 if removed else 1
+
+
+def cmd_prune() -> int:
+    removed = prune_sessions(keep_active=True)
+    print(json.dumps({"pruned": removed, "count": len(removed)}))
+    return 0
+
+
+def cmd_reset(session_id: str | None, reset_all: bool) -> int:
+    if session_id and not reset_all:
+        delete_session(session_id)
+        print(json.dumps({"reset": session_id}))
+        return 0
+    removed = prune_sessions(keep_active=False)
+    print(json.dumps({"reset_all": True, "removed": removed}))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tri-swarm-state", description="TriSwarm runtime state CLI")
+    parser = argparse.ArgumentParser(prog="tri-swarm-state", description="TriSwarm multi-session state CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start", help="Initialize a new TriSwarm session")
+    p_start = sub.add_parser("start", help="Initialize a new isolated TriSwarm session")
     p_start.add_argument("--title", required=True, help="Short swarm session title")
     p_start.add_argument("--tier", choices=VALID_TIERS, help="Active tier override")
-    p_start.add_argument("--session", help="Optional session ID")
+    p_start.add_argument("--session", help="Optional explicit session ID")
+    p_start.add_argument("--workspace", help="Workspace directory path (defaults to cwd)")
+    p_start.add_argument("--conversation", help="Optional AGY conversationId to bind")
 
     p_stage = sub.add_parser("stage", help="Update workflow stage progress")
     p_stage.add_argument("stage", choices=STAGE_ORDER)
@@ -217,6 +316,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--detail", help="Short stage detail")
     p_stage.add_argument("--round", type=int, help="Review round (for review stage)")
     p_stage.add_argument("--waiting-approval", action="store_true", help="Mark status waiting_approval")
+    p_stage.add_argument("--session", help="Target session ID")
+    p_stage.add_argument("--workspace", help="Workspace hint for session lookup")
 
     p_worker = sub.add_parser("worker", help="Update a model worker icon state")
     p_worker.add_argument("brand", choices=VALID_BRANDS)
@@ -225,17 +326,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--task", help="Short task description")
     p_worker.add_argument("--name", help="Worker roster name")
     p_worker.add_argument("--pid", type=int, help="External worker process PID")
+    p_worker.add_argument("--session", help="Target session ID")
+    p_worker.add_argument("--workspace", help="Workspace hint for session lookup")
 
     p_event = sub.add_parser("event", help="Append an activity event")
     p_event.add_argument("--brand", default="system", choices=(*VALID_BRANDS, "system"))
     p_event.add_argument("--stage", choices=STAGE_ORDER)
+    p_event.add_argument("--session", help="Target session ID")
+    p_event.add_argument("--workspace", help="Workspace hint for session lookup")
     p_event.add_argument("message")
 
-    p_finish = sub.add_parser("finish", help="Mark the swarm session completed")
+    p_finish = sub.add_parser("finish", help="Mark a swarm session completed")
     p_finish.add_argument("--summary", help="Completion summary")
+    p_finish.add_argument("--session", help="Target session ID")
+    p_finish.add_argument("--workspace", help="Workspace hint for session lookup")
 
-    sub.add_parser("reset", help="Reset state to idle")
-    sub.add_parser("show", help="Print current state JSON")
+    p_show = sub.add_parser("show", help="Print resolved session state JSON")
+    p_show.add_argument("--session", help="Target session ID")
+    p_show.add_argument("--workspace", help="Workspace hint for session lookup")
+
+    p_list = sub.add_parser("list", help="List all recorded sessions")
+    p_list.add_argument("--active-only", action="store_true", help="Show active sessions only")
+    p_list.add_argument("--json", action="store_true", help="Output JSON array")
+
+    p_del = sub.add_parser("delete", help="Delete one session by ID")
+    p_del.add_argument("session_id")
+
+    sub.add_parser("prune", help="Remove completed/idle sessions while keeping active ones")
+
+    p_reset = sub.add_parser("reset", help="Reset one session or clear all sessions")
+    p_reset.add_argument("--session", help="Specific session ID to remove")
+    p_reset.add_argument("--all", dest="reset_all", action="store_true", help="Clear all sessions")
     return parser
 
 
@@ -244,19 +365,42 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "start":
-        return cmd_start(args.title, args.tier, args.session)
+        return cmd_start(args.title, args.tier, args.session, args.workspace, args.conversation)
     if args.command == "stage":
-        return cmd_stage(args.stage, args.status, args.detail, args.round, args.waiting_approval)
+        return cmd_stage(
+            args.stage,
+            args.status,
+            args.detail,
+            args.round,
+            args.waiting_approval,
+            args.session,
+            args.workspace,
+        )
     if args.command == "worker":
-        return cmd_worker(args.brand, args.state, args.role, args.task, args.name, args.pid)
+        return cmd_worker(
+            args.brand,
+            args.state,
+            args.role,
+            args.task,
+            args.name,
+            args.pid,
+            args.session,
+            args.workspace,
+        )
     if args.command == "event":
-        return cmd_event(args.brand, args.stage, args.message)
+        return cmd_event(args.brand, args.stage, args.message, args.session, args.workspace)
     if args.command == "finish":
-        return cmd_finish(args.summary)
-    if args.command == "reset":
-        return cmd_reset()
+        return cmd_finish(args.summary, args.session, args.workspace)
     if args.command == "show":
-        return cmd_show()
+        return cmd_show(args.session, args.workspace)
+    if args.command == "list":
+        return cmd_list(args.active_only, args.json)
+    if args.command == "delete":
+        return cmd_delete(args.session_id)
+    if args.command == "prune":
+        return cmd_prune()
+    if args.command == "reset":
+        return cmd_reset(args.session, args.reset_all)
     return 2
 
 

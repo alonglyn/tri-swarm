@@ -27,12 +27,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusButton()
         if let button = statusItem.button {
-            button.image = makeMenuBarIcon(active: store.state.anyWorkerActive)
-            button.imagePosition = .imageOnly
             button.action = #selector(togglePopover(_:))
             button.target = self
-            button.toolTip = "TriSwarm · 点击展开协同工作流面板"
+            button.toolTip = "TriSwarm · 点击展开多会话协同面板"
+        }
+    }
+
+    private func updateStatusButton() {
+        guard let button = statusItem?.button else { return }
+        button.image = makeMenuBarIcon(active: store.anySessionWorkerActive)
+        let activeCount = store.activeSessionCount
+        if activeCount > 1 {
+            button.title = " \(activeCount)"
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            button.imagePosition = .imageLeading
+        } else {
+            button.title = ""
+            button.imagePosition = .imageOnly
         }
     }
 
@@ -68,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         )
         let fittingSize = hosting.fittingSize
-        let panelRect = NSRect(x: 0, y: 0, width: max(306, fittingSize.width), height: max(122, fittingSize.height))
+        let panelRect = NSRect(x: 0, y: 0, width: max(318, fittingSize.width), height: max(122, fittingSize.height))
 
         hudPanel = NSPanel(
             contentRect: panelRect,
@@ -116,11 +129,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        store.$state
+        store.$sessions
             .receive(on: RunLoop.main)
-            .sink { [weak self] nextState in
-                guard let self, let button = self.statusItem.button else { return }
-                button.image = self.makeMenuBarIcon(active: nextState.anyWorkerActive)
+            .sink { [weak self] _ in
+                self?.updateStatusButton()
             }
             .store(in: &cancellables)
     }

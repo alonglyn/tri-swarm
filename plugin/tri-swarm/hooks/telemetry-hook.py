@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-blocking AGY lifecycle telemetry hook updating TriSwarmBar state.json."""
+"""Non-blocking per-conversation AGY telemetry hook routing updates to the owning TriSwarm session."""
 
 from __future__ import annotations
 
@@ -8,19 +8,19 @@ import os
 import sys
 from pathlib import Path
 
-# Resolve repo root -> bin/ so we reuse tri_swarm_common without duplicating logic.
 _HOOK_PATH = Path(os.path.realpath(__file__)).resolve()
 _REPO_BIN = _HOOK_PATH.parent.parent.parent.parent / "bin"
 if _REPO_BIN.is_dir():
     sys.path.insert(0, str(_REPO_BIN))
 
 from tri_swarm_common import (  # noqa: E402
+    ACTIVE_STATUSES,
     append_event,
+    bind_conversation_id,
     infer_brand,
-    mutate_state,
+    mutate_session,
     now_ts,
-    read_state_unlocked,
-    state_file_path,
+    resolve_session_id,
 )
 
 
@@ -33,7 +33,47 @@ def _brand_has_active_roster(roster: dict, brand: str, exclude_name: str = "") -
     return False
 
 
-def _handle_post_tool_use(payload: dict) -> None:
+def _extract_workspace_hint(payload: dict) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list) and ws_paths:
+        first = ws_paths[0]
+        if isinstance(first, str) and first.strip():
+            return first.strip()
+    return ""
+
+
+def _infer_and_bind_brand(payload: dict, st: dict) -> str:
+    conv_id = str(payload.get("conversationId") or "")
+    model_name = str(payload.get("modelName") or "")
+    roster = st.setdefault("roster", {})
+
+    if conv_id:
+        for meta in roster.values():
+            if isinstance(meta, dict) and meta.get("conversationId") == conv_id and meta.get("brand"):
+                return meta["brand"]
+
+    inferred = (
+        infer_brand("", model_name, tier=st.get("tier"))
+        if (model_name and model_name != "auto")
+        else "gemini"
+    )
+    if conv_id:
+        for meta in roster.values():
+            if (
+                isinstance(meta, dict)
+                and meta.get("active", True)
+                and not meta.get("conversationId")
+                and meta.get("brand") == inferred
+            ):
+                meta["conversationId"] = conv_id
+                break
+    return inferred
+
+
+def _handle_post_tool_use(session_id: str, conv_id: str, payload: dict) -> None:
     tool_call = payload.get("toolCall") or {}
     tool_name = tool_call.get("name", "")
     args = tool_call.get("args") or {}
@@ -45,25 +85,28 @@ def _handle_post_tool_use(payload: dict) -> None:
         if action == "title" and args.get("title"):
             title = str(args["title"])
             def _set_title(st):
-                if st.get("status") != "idle":
+                if st.get("status") in ACTIVE_STATUSES:
+                    bind_conversation_id(st, conv_id)
                     st["title"] = title
                 return st
-            mutate_state(_set_title)
+            mutate_session(session_id, _set_title)
         elif action == "add":
             wname = str(args.get("name") or "")
             model = str(args.get("model") or "")
             if not wname:
                 return
             def _on_add(st):
-                if st.get("status") == "idle":
+                if st.get("status") not in ACTIVE_STATUSES:
                     return st
                 ts = now_ts()
+                bind_conversation_id(st, conv_id)
                 brand = infer_brand(wname, model, tier=st.get("tier"))
                 roster = st.setdefault("roster", {})
                 roster[wname] = {
                     "brand": brand,
                     "model": model,
                     "active": True,
+                    "conversationId": "",
                     "updatedAt": ts,
                 }
                 w = st["workers"][brand]
@@ -72,15 +115,16 @@ def _handle_post_tool_use(payload: dict) -> None:
                 w["updatedAt"] = ts
                 append_event(st, brand, f"Swarm 添加成员 @{wname}", stage=st.get("currentStage", ""))
                 return st
-            mutate_state(_on_add)
+            mutate_session(session_id, _on_add)
         elif action == "kill":
             wname = str(args.get("name") or "")
             if not wname:
                 return
             def _on_kill(st):
-                if st.get("status") == "idle":
+                if st.get("status") not in ACTIVE_STATUSES:
                     return st
                 ts = now_ts()
+                bind_conversation_id(st, conv_id)
                 roster = st.get("roster") or {}
                 meta = roster.get(wname)
                 if isinstance(meta, dict):
@@ -91,14 +135,15 @@ def _handle_post_tool_use(payload: dict) -> None:
                         st["workers"][brand]["task"] = ""
                         st["workers"][brand]["updatedAt"] = ts
                 return st
-            mutate_state(_on_kill)
+            mutate_session(session_id, _on_kill)
     elif tool_name == "post_message":
         text = str(args.get("text") or "")
         if not text:
             return
         def _on_post(st):
-            if st.get("status") == "idle":
+            if st.get("status") not in ACTIVE_STATUSES:
                 return st
+            bind_conversation_id(st, conv_id)
             roster = st.get("roster") or {}
             ts = now_ts()
             for wname, meta in roster.items():
@@ -108,60 +153,56 @@ def _handle_post_tool_use(payload: dict) -> None:
                         st["workers"][brand]["state"] = "working"
                         st["workers"][brand]["updatedAt"] = ts
             return st
-        mutate_state(_on_post)
+        mutate_session(session_id, _on_post)
 
 
-def _infer_invocation_brand(payload: dict, st: dict) -> str:
-    model_name = str(payload.get("modelName") or "")
-    conv_id = str(payload.get("conversationId") or "")
-    roster = st.get("roster") or {}
-    for wname, meta in roster.items():
-        if isinstance(meta, dict) and meta.get("conversationId") == conv_id and meta.get("brand"):
-            return meta["brand"]
-    if model_name and model_name != "auto":
-        return infer_brand("", model_name, tier=st.get("tier"))
-    return "gemini"
-
-
-def _handle_pre_invocation(payload: dict) -> None:
+def _handle_pre_invocation(session_id: str, conv_id: str, payload: dict) -> None:
     def _on_pre(st):
-        if st.get("status") not in ("running", "waiting_approval", "blocked"):
+        if st.get("status") not in ACTIVE_STATUSES:
             return st
-        brand = _infer_invocation_brand(payload, st)
+        bind_conversation_id(st, conv_id)
+        brand = _infer_and_bind_brand(payload, st)
         w = st["workers"][brand]
         w["state"] = "working"
         w["updatedAt"] = now_ts()
         return st
-    mutate_state(_on_pre)
+    mutate_session(session_id, _on_pre)
 
 
-def _handle_stop(payload: dict) -> None:
+def _handle_stop(session_id: str, conv_id: str, payload: dict) -> None:
     def _on_stop(st):
         if st.get("status") == "idle":
             return st
-        brand = _infer_invocation_brand(payload, st)
+        brand = _infer_and_bind_brand(payload, st)
         w = st["workers"][brand]
         if w.get("state") == "working":
             w["state"] = "idle"
             w["updatedAt"] = now_ts()
         return st
-    mutate_state(_on_stop)
+    mutate_session(session_id, _on_stop)
 
 
 def main() -> int:
     try:
         raw = sys.stdin.read().strip()
-        if raw and state_file_path().is_file():
-            st = read_state_unlocked()
-            if st.get("status") != "idle":
-                payload = json.loads(raw)
+        if raw:
+            payload = json.loads(raw)
+            conv_id = str(payload.get("conversationId") or "")
+            ws_hint = _extract_workspace_hint(payload)
+            session_id = resolve_session_id(
+                conversation_id=conv_id,
+                workspace=ws_hint,
+                allow_ambiguous_workspace=False,
+                allow_fallback_latest=False,
+            )
+            if session_id:
                 event = payload.get("hookEventName", "")
                 if event == "PostToolUse":
-                    _handle_post_tool_use(payload)
+                    _handle_post_tool_use(session_id, conv_id, payload)
                 elif event == "PreInvocation":
-                    _handle_pre_invocation(payload)
+                    _handle_pre_invocation(session_id, conv_id, payload)
                 elif event == "Stop":
-                    _handle_stop(payload)
+                    _handle_stop(session_id, conv_id, payload)
     except Exception:
         pass
     print("{}")

@@ -26,8 +26,42 @@ private func runSelfCheck() -> Int32 {
     return 1
 }
 
+@MainActor
+private func runWatchRegressionTest() -> Int32 {
+    let store = StateStore()
+    store.startMonitoring()
+    defer { store.stopMonitoring() }
+
+    for target in [Tier.max, Tier.mid, Tier.low, Tier.max] {
+        store.setTier(target)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let persisted = StateStore.readConfig(from: store.configFileURL).activeTier
+        if store.activeTier != target || persisted != target {
+            fputs("Watch regression failed for tier \(target.rawValue)\n", stderr)
+            return 2
+        }
+    }
+
+    let result: [String: Any] = [
+        "ok": true,
+        "watch_test": "passed",
+        "final_tier": store.activeTier.rawValue
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]),
+       let text = String(data: data, encoding: .utf8) {
+        print(text)
+        return 0
+    }
+    return 1
+}
+
 if CommandLine.arguments.contains("--check") {
     let code = MainActor.assumeIsolated { runSelfCheck() }
+    exit(code)
+}
+
+if CommandLine.arguments.contains("--check-watch") {
+    let code = MainActor.assumeIsolated { runWatchRegressionTest() }
     exit(code)
 }
 

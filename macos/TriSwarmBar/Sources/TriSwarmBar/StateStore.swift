@@ -15,7 +15,6 @@ final class StateStore: ObservableObject {
     let configFileURL: URL
 
     private var dirWatchers: [DispatchSourceFileSystemObject] = []
-    private var watcherFDs: [Int32] = []
     private var pollTimer: Timer?
     private var demoTask: Task<Void, Never>?
     private var lastSessionsSignature: String = ""
@@ -96,10 +95,6 @@ final class StateStore: ObservableObject {
             source.cancel()
         }
         dirWatchers.removeAll()
-        for fd in watcherFDs where fd >= 0 {
-            close(fd)
-        }
-        watcherFDs.removeAll()
     }
 
     func reloadAll(force: Bool = false) {
@@ -318,17 +313,17 @@ final class StateStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let fd = open(dirURL.path, O_EVTONLY)
         guard fd >= 0 else { return }
-        watcherFDs.append(fd)
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .extend],
-            queue: DispatchQueue.global(qos: .utility)
+            queue: DispatchQueue.main
         )
         source.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.reloadAll(force: true)
-            }
+            self?.reloadAll(force: true)
+        }
+        source.setCancelHandler {
+            close(fd)
         }
         source.resume()
         dirWatchers.append(source)

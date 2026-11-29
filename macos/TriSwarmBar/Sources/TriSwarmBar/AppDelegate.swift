@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusButton() {
         guard let button = statusItem?.button else { return }
-        button.image = makeMenuBarIcon(active: store.anySessionWorkerActive)
+        button.image = Self.makeMenuBarIcon(active: store.anySessionWorkerActive)
         let activeCount = store.activeSessionCount
         if activeCount > 1 {
             button.title = " \(activeCount)"
@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
-    private func makeMenuBarIcon(active: Bool) -> NSImage {
+    nonisolated private static func makeMenuBarIcon(active: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             let top = NSPoint(x: 9, y: 14.2)

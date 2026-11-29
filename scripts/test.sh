@@ -232,7 +232,12 @@ assert s2["workers"]["gemini"]["state"] == "working"
 print("OK: ambiguous unbound hook safely ignored")
 PY
 
-echo "=== [8/8] Building macOS TriSwarmBar.app & running multi-session / low-tier --check ==="
+echo "=== [8/8] Building macOS TriSwarmBar.app & running multi-session / low-tier / watch checks ==="
+if grep -rn "DispatchQueue\.global" "$ROOT_DIR/macos/TriSwarmBar/Sources"; then
+  echo "FAIL: DispatchQueue.global found in @MainActor TriSwarmBar UI/watcher code!" >&2
+  exit 1
+fi
+
 "$ROOT_DIR/bin/tri-swarm-state" reset --all >/dev/null
 "$ROOT_DIR/bin/tri-swarm-state" start --session ui-1 --title "支付重构" --tier max --workspace "$TMP_DIR/ws_alpha" >/dev/null
 "$ROOT_DIR/bin/tri-swarm-state" start --session ui-2 --title "极速版任务" --tier low --workspace "$TMP_DIR/ws_beta" >/dev/null
@@ -241,16 +246,20 @@ bash "$ROOT_DIR/scripts/build-macos.sh"
 "$ROOT_DIR/bin/tri-swarm-ctl" tier set low >/dev/null
 CHECK_OUT="$("$ROOT_DIR/dist/TriSwarmBar.app/Contents/MacOS/TriSwarmBar" --check)"
 echo "$CHECK_OUT"
-python3 - <<'PY' "$CHECK_OUT"
+WATCH_OUT="$("$ROOT_DIR/dist/TriSwarmBar.app/Contents/MacOS/TriSwarmBar" --check-watch)"
+echo "$WATCH_OUT"
+python3 - <<'PY' "$CHECK_OUT" "$WATCH_OUT"
 import json, sys
 d = json.loads(sys.argv[1])
+w = json.loads(sys.argv[2])
 assert d["ok"] is True
 assert d["active_tier"] == "low"
 assert d["floating_visible_default"] is True
 assert d["session_count"] == 2
 assert d["active_session_count"] == 2
 assert d["brands"] == ["Gemini", "Claude", "GPT"]
-print("OK: TriSwarmBar binary low-tier & multi-session --check verified")
+assert w["ok"] is True and w["watch_test"] == "passed"
+print("OK: TriSwarmBar binary low-tier, multi-session & live watcher --check-watch verified")
 PY
 
 echo ""

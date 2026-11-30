@@ -42,8 +42,8 @@ struct FloatingHUDView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Top bar: status dot, title, optional multi-session switcher, tier pill, actions
-            HStack(spacing: 6) {
+            // Top bar: status dot, title, session switcher, tier pill, actions
+            HStack(spacing: 5) {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 7, height: 7)
@@ -54,41 +54,76 @@ struct FloatingHUDView: View {
                     .foregroundStyle(Color.white.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .layoutPriority(1)
 
                 Spacer(minLength: 4)
 
-                if store.sessions.count > 1, let idx = store.currentSessionIndex {
+                let hudList = store.hudSessions
+                if !hudList.isEmpty {
+                    let idx = store.currentSessionIndex ?? 0
                     HStack(spacing: 2) {
-                        Button(action: { store.selectPreviousSession() }) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.8))
-                                .frame(width: 14, height: 16)
-                        }
-                        .buttonStyle(.plain)
-
-                        Text("\(idx + 1)/\(store.sessions.count)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.9))
-
-                        if store.otherActiveSessionCount > 0 {
-                            Circle()
-                                .fill(Color(red: 0.20, green: 0.85, blue: 0.65))
-                                .frame(width: 4.5, height: 4.5)
+                        if hudList.count > 1 {
+                            Button(action: { store.selectPreviousSession() }) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.8))
+                                    .frame(width: 14, height: 16)
+                            }
+                            .buttonStyle(.plain)
                         }
 
-                        Button(action: { store.selectNextSession() }) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.8))
-                                .frame(width: 14, height: 16)
+                        Menu {
+                            ForEach(hudList) { item in
+                                Button {
+                                    store.selectSession(item.sessionId)
+                                } label: {
+                                    let prefix = item.sessionId == session.sessionId ? "✓ " : ""
+                                    let titleText = item.title.isEmpty ? item.sessionId : item.title
+                                    Text("\(prefix)\(titleText) · \(item.status.badgeLabel) · \(item.currentStage.title)")
+                                }
+                            }
+                            if store.selectedSessionId != nil {
+                                Divider()
+                                Button("自动跟随最新活跃会话") {
+                                    store.selectSession(nil)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("\(min(idx + 1, hudList.count))/\(hudList.count)")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.white.opacity(0.9))
+
+                                if store.otherActiveSessionCount > 0 {
+                                    Circle()
+                                        .fill(Color(red: 0.20, green: 0.85, blue: 0.65))
+                                        .frame(width: 4.5, height: 4.5)
+                                }
+
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 7, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.65))
+                            }
+                            .padding(.horizontal, 2)
                         }
-                        .buttonStyle(.plain)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+
+                        if hudList.count > 1 {
+                            Button(action: { store.selectNextSession() }) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.8))
+                                    .frame(width: 14, height: 16)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.white.opacity(0.11)))
-                    .help("切换会话（当前共 \(store.sessions.count) 个会话，\(store.activeSessionCount) 个协同中）")
+                    .fixedSize()
+                    .help("选择或切换未归档会话（共 \(hudList.count) 个未归档，\(store.activeSessionCount) 个协同中）")
                 }
 
                 Text(effectiveTier.shortLabel)
@@ -97,6 +132,19 @@ struct FloatingHUDView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.white.opacity(0.10)))
+                    .fixedSize()
+
+                if !hudList.isEmpty {
+                    Button(action: { store.openInAGY(session) }) {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .frame(width: 19, height: 19)
+                            .background(Circle().fill(Color.white.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("跳转到对应 AGY 会话")
+                }
 
                 Button(action: onExpand) {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -153,18 +201,45 @@ struct FloatingHUDView: View {
             // Bottom strip: 3 model icons (Gemini / Claude|DSH / GPT|DSH)
             HStack(spacing: 7) {
                 ForEach(ModelBrand.allCases) { brand in
+                    let primaryRole: LogicalRole = brand == .gemini ? .coordinator : (brand == .claude ? .claude : .backend)
+                    let cfg = store.effectiveRoleConfig(for: primaryRole, tier: effectiveTier)
+                    let pillTintTier: Tier = (brand == .gpt && cfg.provider == .dsh) ? .low : (effectiveTier == .low && brand == .gpt && cfg.provider == .codex ? .max : effectiveTier)
                     CompactModelPill(
                         brand: brand,
                         activity: session.workerInfo(for: brand).state,
-                        tier: effectiveTier,
+                        tier: pillTintTier,
                         compactPulse: pulse
                     )
                 }
             }
+
+            if let hint = store.navigationHint {
+                HStack(spacing: 6) {
+                    Text(hint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color(red: 0.99, green: 0.78, blue: 0.36))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if store.needsAccessibilityPermission {
+                        Button("去授权") {
+                            store.openAccessibilitySettings()
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.black)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color(red: 0.99, green: 0.78, blue: 0.36)))
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .frame(width: 318)
+        .frame(width: 332)
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -180,8 +255,25 @@ struct FloatingHUDView: View {
         .shadow(color: Color.black.opacity(0.38), radius: 16, y: 6)
         .preferredColorScheme(.dark)
         .onAppear {
-            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+            updatePulseAnimation()
+        }
+        .onChange(of: session.isActive) { _, _ in
+            updatePulseAnimation()
+        }
+        .onChange(of: store.isFloatingVisible) { _, _ in
+            updatePulseAnimation()
+        }
+    }
+
+    private func updatePulseAnimation() {
+        let shouldPulse = session.isActive && store.isFloatingVisible
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
                 pulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                pulse = false
             }
         }
     }

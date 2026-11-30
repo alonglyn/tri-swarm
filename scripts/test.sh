@@ -72,7 +72,29 @@ for role in ("backend", "reviewer"):
 
 assert run("tier", "set", "ultra").returncode != 0
 assert run("tier", "set", "max").returncode == 0
-print("OK: three-tier config & manual switching verified")
+
+# Verify default Codex speed is fast, and role overrides (including Claude -> GPT-6.2 Astra via Codex) work
+show_max = json.loads(run("show", "--json").stdout)
+assert show_max["codex_speed"] == "fast", show_max
+assert show_max["roles"]["backend"]["speed_tier"] == "fast", show_max["roles"]["backend"]
+assert show_max["roles"]["reviewer"]["speed_tier"] == "fast", show_max["roles"]["reviewer"]
+
+assert run("speed", "set", "ultrafast").returncode == 0
+res_ultra = json.loads(run("resolve", "--json").stdout)
+assert res_ultra["codex_speed"] == "ultrafast"
+assert res_ultra["roles"]["backend"]["speed_tier"] == "ultrafast"
+assert run("speed", "set", "fast").returncode == 0
+
+assert run("role", "set", "claude", "--provider", "codex", "--model", "gpt-6.2-astra", "--effort", "xhigh", "--speed", "fast").returncode == 0
+res_ov = json.loads(run("resolve", "--json").stdout)
+assert res_ov["requires_claude_quota"] is False
+assert res_ov["roles"]["claude"]["provider"] == "codex"
+assert res_ov["roles"]["claude"]["model"] == "gpt-6.2-astra"
+assert res_ov["roles"]["claude"]["reasoning_effort"] == "xhigh"
+assert res_ov["roles"]["claude"]["speed_tier"] == "fast"
+assert run("role", "reset").returncode == 0
+assert json.loads(run("resolve", "--json").stdout)["requires_claude_quota"] is True
+print("OK: three-tier config, Codex speed & per-role overrides verified")
 PY
 
 echo "=== [2/8] Verifying SKILL.md and references contain ZERO hardcoded model/tier strings ==="
@@ -136,6 +158,7 @@ cli = os.path.join(root, "bin", "tri-swarm-state")
 sa = json.loads(subprocess.check_output([cli, "show", "--session", "sess-a"], text=True))
 sb = json.loads(subprocess.check_output([cli, "show", "--session", "sess-b"], text=True))
 assert sa["status"] == "completed" and sa["workers"]["gpt"]["state"] == "idle"
+assert sa.get("archived") is True and sa.get("archivedAt") is not None, sa
 assert sb["status"] == "running" and sb["workers"]["claude"]["state"] == "working"
 pruned = json.loads(subprocess.check_output([cli, "prune"], text=True))
 assert "sess-a" in pruned["pruned"]
@@ -167,9 +190,12 @@ import json, sys
 w_max, r_max, w_mid, r_mid, d_low, w_low, r_low = [json.loads(x) for x in sys.argv[1:8]]
 assert w_max["session_id"] == "sess-w" and w_max["provider"] == "codex"
 assert w_max["model"] == "gpt-6.2-astra" and w_max["reasoning_effort"] == "xhigh"
+assert w_max["speed_tier"] == "fast"
+assert any("service_tier=\"fast\"" in arg for arg in w_max["cmd"]), w_max["cmd"]
 assert w_max["sandbox"] == "workspace-write"
 assert r_max["session_id"] == "sess-w" and r_max["provider"] == "codex"
 assert r_max["model"] == "gpt-6.2-sol" and r_max["reasoning_effort"] == "xhigh"
+assert r_max["speed_tier"] == "fast"
 assert r_max["sandbox"] == "read-only"
 assert w_mid["model"] == "gpt-6.2-sol" and w_mid["reasoning_effort"] == "xhigh"
 assert r_mid["model"] == "gpt-6.2-sol" and r_mid["round"] == 2
@@ -180,6 +206,21 @@ assert w_low["provider"] == "dsh" and w_low["model"] == "deepseek-v4.1-flash" an
 assert r_low["provider"] == "dsh" and r_low["model"] == "deepseek-v4.1-flash" and r_low["sandbox"] == "read-only"
 print("OK: max/mid Codex & low DSH routing verified")
 PY
+
+"$ROOT_DIR/bin/tri-swarm-ctl" tier set max >/dev/null
+"$ROOT_DIR/bin/tri-swarm-ctl" role set claude --provider codex --model gpt-6.2-astra --effort xhigh --speed ultrafast >/dev/null
+C_ASTRA="$("$ROOT_DIR/bin/codex-worker" --dry-run --role claude --sandbox read-only --session sess-w "$TMP_DIR/ws_alpha" "design proposal")"
+python3 - <<'PY' "$C_ASTRA"
+import json, sys
+c = json.loads(sys.argv[1])
+assert c["role"] == "claude" and c["ui_brand"] == "claude" and c["provider"] == "codex"
+assert c["model"] == "gpt-6.2-astra" and c["reasoning_effort"] == "xhigh"
+assert c["speed_tier"] == "ultrafast" and c["sandbox"] == "read-only"
+assert any("service_tier=\"ultrafast\"" in arg for arg in c["cmd"]), c["cmd"]
+assert any("features.ultrafast_mode=true" in arg for arg in c["cmd"]), c["cmd"]
+print("OK: Claude role via Codex (gpt-6.2-astra ultrafast) verified")
+PY
+"$ROOT_DIR/bin/tri-swarm-ctl" role reset >/dev/null
 
 set +e
 "$ROOT_DIR/bin/codex-review" --dry-run --round 3 --uncommitted "$TMP_DIR/ws_alpha" >/dev/null 2>&1
@@ -256,6 +297,27 @@ s2 = json.loads(subprocess.check_output([cli, "show", "--session", "same-2"], te
 assert s1["workers"]["gemini"]["state"] == "working"
 assert s2["workers"]["gemini"]["state"] == "working"
 print("OK: ambiguous unbound hook safely ignored")
+PY
+
+# Verify single active session is NOT hijacked by an unrelated conversation, and a new swarm creates its own session
+"$ROOT_DIR/bin/tri-swarm-state" reset --all >/dev/null
+"$ROOT_DIR/bin/tri-swarm-state" start --session sole-1 --title "SoleSession" --tier max --workspace "$TMP_DIR/ws_alpha" --conversation "conv-sole" >/dev/null
+python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
+{"hookEventName":"PreInvocation","conversationId":"conv-unrelated","cwd":"$TMP_DIR/ws_beta","modelName":"gemini-4-neon-high"}
+JSON
+python3 "$ROOT_DIR/plugin/tri-swarm/hooks/telemetry-hook.py" <<JSON >/dev/null
+{"hookEventName":"PostToolUse","conversationId":"conv-new-swarm","cwd":"$TMP_DIR/ws_beta","toolCall":{"name":"swarm","args":{"action":"title","title":"SecondSwarm"}}}
+JSON
+python3 - <<'PY' "$ROOT_DIR"
+import json, os, subprocess, sys
+root = sys.argv[1]
+cli = os.path.join(root, "bin", "tri-swarm-state")
+lst = json.loads(subprocess.check_output([cli, "list", "--json"], text=True))
+assert len(lst) == 2, lst
+by_id = {s["sessionId"]: s for s in lst}
+assert "conv-unrelated" not in (by_id["sole-1"].get("conversationIds") or []), by_id["sole-1"]
+assert "agy-conv-new-swa" in by_id or any("conv-new-swarm" in (s.get("conversationIds") or []) for s in lst), lst
+print("OK: single-session hijack prevented & new swarm auto-creates isolated session")
 PY
 
 echo "=== [8/8] Building macOS TriSwarmBar.app & running multi-session / low-tier / watch checks ==="

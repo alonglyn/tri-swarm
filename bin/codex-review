@@ -12,6 +12,7 @@ from pathlib import Path
 
 from tri_swarm_common import (
     append_event,
+    build_codex_exec_cmd,
     build_dsh_command,
     discover_codex_binary,
     discover_dsh_binary,
@@ -261,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Default Codex reviewer provider
     effort = role_spec.get("reasoning_effort", "xhigh")
+    speed_tier = role_spec.get("speed_tier", tier_cfg.get("codex_speed", "fast"))
     codex_bin = discover_codex_binary()
     if not codex_bin:
         print(
@@ -272,21 +274,16 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.NamedTemporaryFile(prefix="codex-review-out-", suffix=".txt", delete=False) as tf:
         last_msg_path = Path(tf.name)
 
-    cmd = [
-        codex_bin,
-        "exec",
-        "-m",
-        model,
-        "-c",
-        f'model_reasoning_effort="{effort}"',
-        "-s",
-        "read-only",
-        "-C",
-        str(workdir),
-        "-o",
-        str(last_msg_path),
-        prompt,
-    ]
+    cmd = build_codex_exec_cmd(
+        codex_bin=codex_bin,
+        model=model,
+        effort=effort,
+        speed_tier=speed_tier,
+        sandbox_mode="read-only",
+        workdir=workdir,
+        last_msg_path=last_msg_path,
+        prompt=prompt,
+    )
 
     if args.dry_run:
         last_msg_path.unlink(missing_ok=True)
@@ -300,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             "codex_bin": codex_bin,
             "model": model,
             "reasoning_effort": effort,
+            "speed_tier": speed_tier,
             "sandbox": "read-only",
             "workdir": str(workdir),
             "cmd": cmd,
@@ -327,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             pid=proc.pid,
             worker_name="codex-review",
             detail=f"第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查中 ({model})",
-            event_msg=f"GPT ({model} {effort}) 开始第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查",
+            event_msg=f"GPT ({model} {effort} · {speed_tier}) 开始第 {args.round_num}/{MAX_REVIEW_ROUNDS} 轮审查",
         )
 
         assert proc.stdout is not None

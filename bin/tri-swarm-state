@@ -37,7 +37,12 @@ def _ensure_session_id(
     workspace: str | None,
     create_title: str | None = None,
 ) -> str:
-    sid = resolve_session_id(explicit_id=explicit_sid, workspace=workspace)
+    env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None
+    sid = resolve_session_id(
+        explicit_id=explicit_sid,
+        workspace=workspace,
+        conversation_id=env_conv,
+    )
     if sid:
         return sid
     sid = new_session_id()
@@ -66,6 +71,7 @@ def cmd_start(
         return 2
     sid = session_id or new_session_id()
     ws = normalize_workspace(workspace or os.getcwd())
+    effective_conv = conversation_id or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or None)
 
     def _start(_state):
         ts = now_ts()
@@ -74,7 +80,7 @@ def cmd_start(
         st["status"] = "running"
         st["currentStage"] = "intake"
         st["startedAt"] = ts
-        bind_conversation_id(st, conversation_id)
+        bind_conversation_id(st, effective_conv)
         st["stages"]["intake"]["status"] = "active"
         st["stages"]["intake"]["detail"] = "理解需求与代码库"
         st["stages"]["intake"]["updatedAt"] = ts
@@ -138,6 +144,10 @@ def cmd_stage(
             st["status"] = "blocked"
         elif st.get("status") in ("waiting_approval", "blocked", "completed"):
             st["status"] = "running"
+
+        if status == "active":
+            st["archived"] = False
+            st["archivedAt"] = None
 
         msg = detail or f"阶段 {stage} -> {status}"
         append_event(st, "system", msg, stage=stage)
@@ -234,6 +244,8 @@ def cmd_finish(summary: str | None, session_id: str | None, workspace: str | Non
             st["stages"][name]["updatedAt"] = ts
         st["currentStage"] = "verify"
         st["status"] = "completed"
+        st["archived"] = True
+        st["archivedAt"] = ts
         for brand in VALID_BRANDS:
             st["workers"][brand]["state"] = "idle"
             st["workers"][brand]["task"] = ""

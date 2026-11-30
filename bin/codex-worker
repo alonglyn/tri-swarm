@@ -13,6 +13,7 @@ from pathlib import Path
 
 from tri_swarm_common import (
     append_event,
+    build_codex_exec_cmd,
     build_dsh_command,
     discover_codex_binary,
     discover_dsh_binary,
@@ -27,50 +28,11 @@ from tri_swarm_common import (
 )
 
 
-def build_codex_cmd(
-    codex_bin: str,
-    model: str,
-    effort: str,
-    workdir: Path,
-    last_msg_path: Path,
-    prompt: str,
-    resume_session: str | None,
-) -> list[str]:
-    effort_cfg = f'model_reasoning_effort="{effort}"'
-    if resume_session:
-        return [
-            codex_bin,
-            "exec",
-            "resume",
-            "-m",
-            model,
-            "-c",
-            effort_cfg,
-            "-o",
-            str(last_msg_path),
-            resume_session,
-            prompt,
-        ]
-    return [
-        codex_bin,
-        "exec",
-        "-m",
-        model,
-        "-c",
-        effort_cfg,
-        "-s",
-        "workspace-write",
-        "-C",
-        str(workdir),
-        "-o",
-        str(last_msg_path),
-        prompt,
-    ]
-
-
-def _set_gpt_state(
+def _set_worker_state(
     session_id: str,
     workdir: Path,
+    ui_brand: str,
+    role_label: str,
     state_val: str,
     task_label: str,
     pid: int | None,
@@ -83,15 +45,15 @@ def _set_gpt_state(
             st["status"] = "running"
             st["startedAt"] = st.get("startedAt") or ts
             st["title"] = st.get("title") or task_label
-        w = st["workers"]["gpt"]
+        w = st["workers"][ui_brand]
         w["state"] = state_val
-        w["role"] = "后端主力"
+        w["role"] = role_label
         w["task"] = task_label if state_val == "working" else ""
         w["workerName"] = worker_name
         w["pid"] = pid if state_val == "working" else None
         w["updatedAt"] = ts
         if event_msg:
-            append_event(st, "gpt", event_msg, stage=st.get("currentStage", "dev"))
+            append_event(st, ui_brand, event_msg, stage=st.get("currentStage", "dev"))
         return st
 
     try:
@@ -103,7 +65,14 @@ def _set_gpt_state(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="codex-worker",
-        description="Run backend worker using active TriSwarm fixed tier (Codex or DSH)",
+        description="Run backend or Claude-role worker using active TriSwarm config (Codex or DSH)",
+    )
+    parser.add_argument("--role", default="backend", choices=("backend", "claude"), help="Target TriSwarm role")
+    parser.add_argument(
+        "--sandbox",
+        default="workspace-write",
+        choices=("workspace-write", "read-only"),
+        help="Codex/DSH sandbox policy",
     )
     parser.add_argument("--resume", dest="resume_session", help="Resume an existing worker session ID")
     parser.add_argument("--session", dest="swarm_session", help="Target TriSwarm session ID")
@@ -128,9 +97,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     tier_cfg = resolve_tier_config()
-    role_spec = tier_cfg["roles"]["backend"]
+    role_name = args.role
+    role_spec = tier_cfg["roles"][role_name]
     provider = role_spec.get("provider", "codex")
     model = role_spec["model"]
+    ui_brand = role_spec.get("ui_brand", "claude" if role_name == "claude" else "gpt")
+    role_label = "方案与前端" if role_name == "claude" else "后端主力"
+
+    if provider == "agy":
+        print(
+            f"Error: role '{role_name}' is configured for AGY native provider ({model}), not codex-worker.",
+            file=sys.stderr,
+        )
+        return 2
 
     if provider == "dsh":
         dsh_bin = discover_dsh_binary()
@@ -145,19 +124,20 @@ def main(argv: list[str] | None = None) -> int:
             cmd = build_dsh_command(
                 dsh_bin=dsh_bin,
                 patch_path=Path("<ephemeral-patch.yml>"),
-                sandbox_mode="workspace-write",
+                sandbox_mode=args.sandbox,
                 prompt=args.prompt,
                 resume_session=args.resume_session,
             )
             payload = {
                 "tier": tier_cfg["tier"],
-                "role": "backend",
+                "role": role_name,
+                "ui_brand": ui_brand,
                 "provider": "dsh",
                 "session_id": resolved_sid,
                 "dsh_bin": dsh_bin,
                 "dsh_provider": dsh_provider,
                 "model": model,
-                "sandbox": "workspace-write",
+                "sandbox": args.sandbox,
                 "workdir": str(workdir),
                 "cmd": cmd,
             }
@@ -171,31 +151,34 @@ def main(argv: list[str] | None = None) -> int:
                 dsh_bin=dsh_bin,
                 provider=dsh_provider,
                 model=model,
-                sandbox_mode="workspace-write",
+                sandbox_mode=args.sandbox,
                 workdir=workdir,
                 prompt=args.prompt,
                 resume_session=args.resume_session,
-                on_start=lambda pid: _set_gpt_state(
+                on_start=lambda pid: _set_worker_state(
                     active_sid,
                     workdir,
+                    ui_brand,
+                    role_label,
                     "working",
                     args.task_label,
                     pid,
                     "dsh-worker",
-                    event_msg=f"DSH ({model}) 开始后端任务：{args.task_label}",
+                    event_msg=f"DSH ({model}) 开始{role_label}任务：{args.task_label}",
                 ),
             )
             return exit_code
         finally:
             note = (
-                f"DSH 完成后端任务：{args.task_label}"
+                f"DSH 完成{role_label}任务：{args.task_label}"
                 if exit_code == 0
-                else f"DSH 后端任务退出 (code={exit_code})：{args.task_label}"
+                else f"DSH {role_label}任务退出 (code={exit_code})：{args.task_label}"
             )
-            _set_gpt_state(active_sid, workdir, "idle", "", None, "dsh-worker", event_msg=note)
+            _set_worker_state(active_sid, workdir, ui_brand, role_label, "idle", "", None, "dsh-worker", event_msg=note)
 
-    # Default Codex backend provider
+    # Codex provider
     effort = role_spec.get("reasoning_effort", "xhigh")
+    speed_tier = role_spec.get("speed_tier", tier_cfg.get("codex_speed", "fast"))
     codex_bin = discover_codex_binary()
     if not codex_bin:
         print(
@@ -207,10 +190,12 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.NamedTemporaryFile(prefix="codex-worker-out-", suffix=".txt", delete=False) as tf:
         last_msg_path = Path(tf.name)
 
-    cmd = build_codex_cmd(
+    cmd = build_codex_exec_cmd(
         codex_bin=codex_bin,
         model=model,
         effort=effort,
+        speed_tier=speed_tier,
+        sandbox_mode=args.sandbox,
         workdir=workdir,
         last_msg_path=last_msg_path,
         prompt=args.prompt,
@@ -221,13 +206,15 @@ def main(argv: list[str] | None = None) -> int:
         last_msg_path.unlink(missing_ok=True)
         payload = {
             "tier": tier_cfg["tier"],
-            "role": "backend",
+            "role": role_name,
+            "ui_brand": ui_brand,
             "provider": "codex",
             "session_id": resolved_sid,
             "codex_bin": codex_bin,
             "model": model,
             "reasoning_effort": effort,
-            "sandbox": "resume" if args.resume_session else "workspace-write",
+            "speed_tier": speed_tier,
+            "sandbox": "resume" if args.resume_session else args.sandbox,
             "workdir": str(workdir),
             "cmd": cmd,
         }
@@ -245,14 +232,16 @@ def main(argv: list[str] | None = None) -> int:
             stderr=subprocess.STDOUT,
             text=True,
         )
-        _set_gpt_state(
+        _set_worker_state(
             active_sid,
             workdir,
+            ui_brand,
+            role_label,
             "working",
             args.task_label,
             proc.pid,
             "codex-worker",
-            event_msg=f"GPT ({model} {effort}) 开始后端任务：{args.task_label}",
+            event_msg=f"{ui_brand.upper()} ({model} {effort} · {speed_tier}) 开始{role_label}任务：{args.task_label}",
         )
 
         output_lines: list[str] = []
@@ -279,11 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         last_msg_path.unlink(missing_ok=True)
         status_note = (
-            f"GPT 完成后端任务：{args.task_label}"
+            f"{ui_brand.upper()} 完成{role_label}任务：{args.task_label}"
             if exit_code == 0
-            else f"GPT 后端任务退出 (code={exit_code})：{args.task_label}"
+            else f"{ui_brand.upper()} {role_label}任务退出 (code={exit_code})：{args.task_label}"
         )
-        _set_gpt_state(active_sid, workdir, "idle", "", None, "codex-worker", event_msg=status_note)
+        _set_worker_state(active_sid, workdir, ui_brand, role_label, "idle", "", None, "codex-worker", event_msg=status_note)
 
 
 if __name__ == "__main__":

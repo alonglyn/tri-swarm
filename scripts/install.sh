@@ -27,7 +27,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
   "active_tier": "max",
   "codex_bin": "",
   "dsh_bin": "",
-  "dsh_provider": ""
+  "dsh_provider": "",
+  "codex_speed": "fast",
+  "role_overrides": {},
+  "refresh_interval_seconds": 5
 }
 JSON
 else

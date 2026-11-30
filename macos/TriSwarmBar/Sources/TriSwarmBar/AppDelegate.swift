@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let store = StateStore()
 
     private var statusItem: NSStatusItem!
@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = NSHostingController(
             rootView: PopoverPanelView(
                 store: store,
@@ -81,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         )
         let fittingSize = hosting.fittingSize
-        let panelRect = NSRect(x: 0, y: 0, width: max(318, fittingSize.width), height: max(122, fittingSize.height))
+        let panelRect = NSRect(x: 0, y: 0, width: max(332, fittingSize.width), height: max(122, fittingSize.height))
 
         hudPanel = NSPanel(
             contentRect: panelRect,
@@ -135,6 +136,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusButton()
             }
             .store(in: &cancellables)
+
+        store.$navigationHint
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, let hosting = self.hudPanel?.contentView else { return }
+                let oldFrame = self.hudPanel.frame
+                let fitting = hosting.fittingSize
+                let newHeight = max(122, fitting.height)
+                let newWidth = max(332, fitting.width)
+                let newFrame = NSRect(
+                    x: oldFrame.maxX - newWidth,
+                    y: oldFrame.maxY - newHeight,
+                    width: newWidth,
+                    height: newHeight
+                )
+                self.hudPanel.setFrame(newFrame, display: true)
+            }
+            .store(in: &cancellables)
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        store.isPopoverVisible = true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        store.isPopoverVisible = false
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -147,6 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopoverFromStatusBar() {
         guard let button = statusItem.button else { return }
+        let screen = button.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleHeight = screen?.visibleFrame.height ?? 720
+        store.maxPopoverHeight = max(360, visibleHeight - 28)
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }

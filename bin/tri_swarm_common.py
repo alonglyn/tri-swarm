@@ -18,6 +18,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 STAGE_ORDER = ("intake", "plan", "design", "dev", "review", "verify")
 VALID_TIERS = ("max", "mid", "low")
 VALID_BRANDS = ("gemini", "claude", "gpt")
+VALID_ROLES = ("coordinator", "claude", "backend", "reviewer")
+VALID_PROVIDERS = ("agy", "codex", "dsh")
+VALID_CODEX_SPEEDS = ("default", "fast", "ultrafast")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 VALID_WORKER_STATES = ("idle", "working", "waiting")
 VALID_STAGE_STATES = ("pending", "active", "done", "blocked")
 ACTIVE_STATUSES = ("running", "waiting_approval", "blocked")
@@ -121,16 +125,46 @@ def load_tiers_registry() -> Dict[str, Any]:
         return json.load(handle)
 
 
+def _sanitize_role_overrides(raw: Any) -> Dict[str, Dict[str, str]]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: Dict[str, Dict[str, str]] = {}
+    for role, spec in raw.items():
+        if role not in VALID_ROLES or not isinstance(spec, dict):
+            continue
+        entry: Dict[str, str] = {}
+        prov = str(spec.get("provider") or "").strip().lower()
+        if prov in VALID_PROVIDERS:
+            entry["provider"] = prov
+        model = str(spec.get("model") or "").strip()
+        if model:
+            entry["model"] = model
+        effort = str(spec.get("reasoning_effort") or "").strip().lower()
+        if effort in VALID_EFFORTS:
+            entry["reasoning_effort"] = effort
+        speed = str(spec.get("speed_tier") or "").strip().lower()
+        if speed in VALID_CODEX_SPEEDS:
+            entry["speed_tier"] = speed
+        if entry:
+            cleaned[role] = entry
+    return cleaned
+
+
 def load_user_config() -> Dict[str, Any]:
-    """Load user configuration, defaulting to max tier when absent."""
+    """Load user configuration, defaulting to max tier and fast Codex speed when absent."""
     registry = load_tiers_registry()
     default_tier = registry.get("default_tier", "max")
+    default_speed = registry.get("default_codex_speed", "fast")
+    if default_speed not in VALID_CODEX_SPEEDS:
+        default_speed = "fast"
     cfg_path = user_config_path()
-    empty = {
+    empty: Dict[str, Any] = {
         "active_tier": default_tier,
         "codex_bin": "",
         "dsh_bin": "",
         "dsh_provider": "",
+        "codex_speed": default_speed,
+        "role_overrides": {},
     }
     if not cfg_path.exists():
         return empty
@@ -145,38 +179,233 @@ def load_user_config() -> Dict[str, Any]:
     tier = raw.get("active_tier", default_tier)
     if tier not in VALID_TIERS:
         tier = default_tier
+    codex_speed = str(raw.get("codex_speed") or default_speed).strip().lower()
+    if codex_speed not in VALID_CODEX_SPEEDS:
+        codex_speed = default_speed
     return {
         "active_tier": tier,
         "codex_bin": str(raw.get("codex_bin") or ""),
         "dsh_bin": str(raw.get("dsh_bin") or ""),
         "dsh_provider": str(raw.get("dsh_provider") or ""),
+        "codex_speed": codex_speed,
+        "role_overrides": _sanitize_role_overrides(raw.get("role_overrides")),
+        "refresh_interval_seconds": raw.get("refresh_interval_seconds", 5),
     }
 
 
-def save_user_config(active_tier: str, codex_bin: Optional[str] = None) -> Dict[str, Any]:
-    """Validate and atomically persist the user tier configuration."""
+def save_user_config(
+    active_tier: str,
+    codex_bin: Optional[str] = None,
+    codex_speed: Optional[str] = None,
+    role_overrides: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Validate and atomically persist the user tier and role override configuration."""
     if active_tier not in VALID_TIERS:
         raise ValueError(f"Invalid tier '{active_tier}'. Must be one of: {', '.join(VALID_TIERS)}")
     current = load_user_config()
+    eff_speed = current["codex_speed"] if codex_speed is None else codex_speed.strip().lower()
+    if eff_speed not in VALID_CODEX_SPEEDS:
+        raise ValueError(f"Invalid codex_speed '{eff_speed}'. Must be one of: {', '.join(VALID_CODEX_SPEEDS)}")
+    eff_overrides = (
+        current["role_overrides"]
+        if role_overrides is None
+        else _sanitize_role_overrides(role_overrides)
+    )
     new_cfg = {
         "active_tier": active_tier,
         "codex_bin": current["codex_bin"] if codex_bin is None else codex_bin,
         "dsh_bin": current.get("dsh_bin", ""),
         "dsh_provider": current.get("dsh_provider", ""),
+        "codex_speed": eff_speed,
+        "role_overrides": eff_overrides,
+        "refresh_interval_seconds": current.get("refresh_interval_seconds", 5),
     }
     atomic_write_json(user_config_path(), new_cfg)
     return new_cfg
 
 
+def set_codex_speed(speed: str) -> Dict[str, Any]:
+    """Update the global Codex speed tier and sync per-role speed overrides."""
+    current = load_user_config()
+    overrides = dict(current.get("role_overrides") or {})
+    for role_name in list(overrides.keys()):
+        entry = dict(overrides[role_name])
+        entry.pop("speed_tier", None)
+        if entry:
+            overrides[role_name] = entry
+        else:
+            overrides.pop(role_name, None)
+    return save_user_config(current["active_tier"], codex_speed=speed, role_overrides=overrides)
+
+
+def set_role_override(
+    role: str,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    speed_tier: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist per-role provider/model/effort/speed override on top of the active tier."""
+    if role not in VALID_ROLES:
+        raise ValueError(f"Invalid role '{role}'. Must be one of: {', '.join(VALID_ROLES)}")
+    current = load_user_config()
+    overrides = dict(current.get("role_overrides") or {})
+    entry = dict(overrides.get(role) or {})
+    if provider is not None:
+        p = provider.strip().lower()
+        if p not in VALID_PROVIDERS:
+            raise ValueError(f"Invalid provider '{p}'. Must be one of: {', '.join(VALID_PROVIDERS)}")
+        entry["provider"] = p
+    if model is not None:
+        m = model.strip()
+        if not m:
+            raise ValueError("Model cannot be empty")
+        entry["model"] = m
+    if reasoning_effort is not None:
+        e = reasoning_effort.strip().lower()
+        if e not in VALID_EFFORTS:
+            raise ValueError(f"Invalid reasoning_effort '{e}'. Must be one of: {', '.join(VALID_EFFORTS)}")
+        entry["reasoning_effort"] = e
+    if speed_tier is not None:
+        s = speed_tier.strip().lower()
+        if s not in VALID_CODEX_SPEEDS:
+            raise ValueError(f"Invalid speed_tier '{s}'. Must be one of: {', '.join(VALID_CODEX_SPEEDS)}")
+        entry["speed_tier"] = s
+    overrides[role] = entry
+    return save_user_config(current["active_tier"], role_overrides=overrides)
+
+
+def clear_role_overrides(role: Optional[str] = None) -> Dict[str, Any]:
+    """Clear overrides for a single role or all roles."""
+    current = load_user_config()
+    if role is None:
+        return save_user_config(current["active_tier"], role_overrides={})
+    if role not in VALID_ROLES:
+        raise ValueError(f"Invalid role '{role}'. Must be one of: {', '.join(VALID_ROLES)}")
+    overrides = dict(current.get("role_overrides") or {})
+    overrides.pop(role, None)
+    return save_user_config(current["active_tier"], role_overrides=overrides)
+
+
+def _format_role_display(role_name: str, spec: Dict[str, Any]) -> str:
+    model = spec.get("model", "")
+    provider = spec.get("provider", "")
+    effort = spec.get("reasoning_effort", "")
+    speed = spec.get("speed_tier", "")
+    if provider == "codex":
+        speed_label = {"default": "Std", "fast": "Fast", "ultrafast": "Ultra"}.get(speed, speed)
+        parts = [p for p in (effort, speed_label) if p]
+        return f"{model} ({' · '.join(parts)})" if parts else model
+    if role_name == "claude" and provider == "agy" and "claude" not in model.lower():
+        return "Claude"
+    if effort:
+        return f"{model} ({effort})"
+    return model
+
+
 def resolve_tier_config(tier: Optional[str] = None) -> Dict[str, Any]:
-    """Resolve full tier metadata and role mappings for the active or specified tier."""
+    """Resolve full tier metadata and role mappings (with user overrides and Codex speed)."""
+    import copy
+
     registry = load_tiers_registry()
-    active_tier = tier or load_user_config()["active_tier"]
+    user_cfg = load_user_config()
+    active_tier = tier or user_cfg["active_tier"]
     if active_tier not in registry.get("tiers", {}):
         raise ValueError(f"Unknown tier: {active_tier}")
-    tier_spec = dict(registry["tiers"][active_tier])
+
+    tier_spec = copy.deepcopy(registry["tiers"][active_tier])
     tier_spec["tier"] = active_tier
+    global_speed = user_cfg.get("codex_speed", "fast")
+    overrides = user_cfg.get("role_overrides") or {}
+    roles = tier_spec.get("roles", {})
+
+    for role_name, spec in roles.items():
+        ov = overrides.get(role_name) if tier is None else None
+        changed = False
+        if isinstance(ov, dict):
+            for key in ("provider", "model", "reasoning_effort", "speed_tier"):
+                if key in ov and ov[key]:
+                    spec[key] = ov[key]
+                    changed = True
+
+        if spec.get("provider") == "codex":
+            spec.setdefault("reasoning_effort", "xhigh")
+            if not (isinstance(ov, dict) and ov.get("speed_tier")):
+                spec["speed_tier"] = global_speed
+                changed = True
+        else:
+            spec.pop("speed_tier", None)
+
+        if changed:
+            spec["display_name"] = _format_role_display(role_name, spec)
+
+    claude_spec = roles.get("claude", {})
+    tier_spec["requires_claude_quota"] = (
+        claude_spec.get("provider") == "agy"
+        and "claude" in str(claude_spec.get("model", "")).lower()
+    )
+    tier_spec["requires_codex"] = any(
+        spec.get("provider") == "codex" for spec in roles.values()
+    )
+    tier_spec["requires_dsh"] = any(
+        spec.get("provider") == "dsh" for spec in roles.values()
+    )
+    tier_spec["codex_speed"] = global_speed
+    tier_spec["role_overrides"] = overrides if tier is None else {}
     return tier_spec
+
+
+def build_codex_exec_cmd(
+    codex_bin: str,
+    model: str,
+    effort: str,
+    speed_tier: str,
+    sandbox_mode: str,
+    workdir: Path,
+    last_msg_path: Path,
+    prompt: str,
+    resume_session: Optional[str] = None,
+) -> List[str]:
+    """Build a Codex CLI command with explicit reasoning effort and service speed tier."""
+    effort_cfg = f'model_reasoning_effort="{effort}"'
+    eff_speed = speed_tier if speed_tier in VALID_CODEX_SPEEDS else "fast"
+    speed_flags: List[str] = ["-c", f'service_tier="{eff_speed}"']
+    if eff_speed == "fast":
+        speed_flags.extend(["-c", "features.fast_mode=true"])
+    elif eff_speed == "ultrafast":
+        speed_flags.extend(["-c", "features.ultrafast_mode=true"])
+
+    if resume_session:
+        return [
+            codex_bin,
+            "exec",
+            "resume",
+            "-m",
+            model,
+            "-c",
+            effort_cfg,
+            *speed_flags,
+            "-o",
+            str(last_msg_path),
+            resume_session,
+            prompt,
+        ]
+    return [
+        codex_bin,
+        "exec",
+        "-m",
+        model,
+        "-c",
+        effort_cfg,
+        *speed_flags,
+        "-s",
+        sandbox_mode,
+        "-C",
+        str(workdir),
+        "-o",
+        str(last_msg_path),
+        prompt,
+    ]
 
 
 def _discover_binary(env_var: str, cfg_key: str, cmd_name: str, defaults: tuple[str, ...]) -> Optional[str]:
@@ -381,6 +610,8 @@ def make_default_state(
         "events": [],
         "startedAt": 0,
         "updatedAt": ts,
+        "archived": False,
+        "archivedAt": None,
     }
 
 
@@ -417,6 +648,7 @@ def read_session_unlocked(
         data.setdefault("conversationIds", [])
         data.setdefault("roster", {})
         data.setdefault("events", [])
+        data.setdefault("archived", False)
         return data
     except Exception:
         return make_default_state(tier=tier, session_id=session_id, workspace=workspace)
@@ -508,10 +740,9 @@ def resolve_session_id(
                 return None
             return scored[0][2]
 
-    if len(active) == 1:
-        return active[0]["sessionId"]
-
     if allow_fallback_latest:
+        if len(active) == 1:
+            return active[0]["sessionId"]
         if active:
             return active[0]["sessionId"]
         return sessions[0]["sessionId"]

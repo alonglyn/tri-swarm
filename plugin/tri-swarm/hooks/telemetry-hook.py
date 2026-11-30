@@ -18,9 +18,13 @@ from tri_swarm_common import (  # noqa: E402
     append_event,
     bind_conversation_id,
     infer_brand,
+    make_default_state,
     mutate_session,
+    normalize_workspace,
     now_ts,
+    read_session_unlocked,
     resolve_session_id,
+    session_file_path,
 )
 
 
@@ -198,6 +202,67 @@ def _handle_stop(session_id: str, conv_id: str, payload: dict) -> None:
     mutate_session(session_id, _on_stop)
 
 
+def _ensure_swarm_session_for_post_tool_use(
+    session_id: str | None, conv_id: str, ws_hint: str, payload: dict
+) -> str | None:
+    tool_call = payload.get("toolCall") or {}
+    tool_name = tool_call.get("name", "")
+    args = tool_call.get("args") or {}
+    if tool_name != "swarm" or not isinstance(args, dict):
+        return session_id
+
+    action = str(args.get("action") or "").lower()
+    if action not in ("title", "add"):
+        return session_id
+
+    # If matched only via workspace while a different coordinator already owns that session,
+    # start a fresh isolated session for this new swarm coordinator.
+    if session_id and conv_id and action == "title":
+        if session_file_path(session_id).is_file():
+            existing = read_session_unlocked(session_id)
+            cids = existing.get("conversationIds") or []
+            if cids and conv_id not in cids:
+                session_id = None
+
+    if session_id:
+        return session_id
+
+    if not conv_id:
+        return None
+
+    new_sid = f"agy-{conv_id[:12]}"
+    ws = normalize_workspace(ws_hint)
+    title = str(args.get("title") or "").strip() or (
+        f"{Path(ws).name} Swarm" if ws else "AGY Swarm"
+    )
+
+    def _init(st):
+        if st.get("status") == "idle":
+            ts = now_ts()
+            fresh = make_default_state(session_id=new_sid, workspace=ws)
+            fresh["title"] = title
+            fresh["status"] = "running"
+            fresh["currentStage"] = "plan"
+            fresh["startedAt"] = ts
+            fresh["stages"]["intake"]["status"] = "done"
+            fresh["stages"]["intake"]["updatedAt"] = ts
+            fresh["stages"]["plan"]["status"] = "active"
+            fresh["stages"]["plan"]["detail"] = "Swarm 协同中"
+            fresh["stages"]["plan"]["updatedAt"] = ts
+            fresh["workers"]["gemini"]["state"] = "working"
+            fresh["workers"]["gemini"]["role"] = "主控"
+            fresh["workers"]["gemini"]["workerName"] = "coordinator"
+            fresh["workers"]["gemini"]["updatedAt"] = ts
+            bind_conversation_id(fresh, conv_id)
+            append_event(fresh, "gemini", f"启动 Swarm：{title}", stage="plan")
+            return fresh
+        bind_conversation_id(st, conv_id)
+        return st
+
+    mutate_session(new_sid, _init, workspace=ws)
+    return new_sid
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read().strip()
@@ -211,11 +276,15 @@ def main() -> int:
                 allow_ambiguous_workspace=False,
                 allow_fallback_latest=False,
             )
-            if session_id:
-                event = payload.get("hookEventName", "")
-                if event == "PostToolUse":
+            event = payload.get("hookEventName", "")
+            if event == "PostToolUse":
+                session_id = _ensure_swarm_session_for_post_tool_use(
+                    session_id, conv_id, ws_hint, payload
+                )
+                if session_id:
                     _handle_post_tool_use(session_id, conv_id, payload)
-                elif event == "PreInvocation":
+            elif session_id:
+                if event == "PreInvocation":
                     _handle_pre_invocation(session_id, conv_id, payload)
                 elif event == "Stop":
                     _handle_stop(session_id, conv_id, payload)

@@ -55,15 +55,20 @@ TRI_SWARM_SESSION="$(tri-swarm-state start --title "<4-8字中文任务标题>" 
 tri-swarm-state stage plan --session "$TRI_SWARM_SESSION" --status active --detail "主控与方案角色独立出方案"
 ```
 1. **主控先独立构思自己的方案**（不要先看对方的输出）。
-2. **并行启动 `claude-architect` Worker**（读权限 `workspace:"inherit"`），模型必须使用 `resolve` 返回的 `roles.claude.model`：
-   ```text
-   swarm{
-     action: "add",
-     name: "claude-architect",
-     model: "<resolved roles.claude.model>",
-     brief: "<见 references/role-briefs.md 的 claude-architect 模板>"
-   }
-   ```
+2. **并行启动 `claude-architect`**：根据 `resolve` 返回的 `roles.claude.provider` 路由：
+   - 若 `roles.claude.provider == "agy"`（AGY 原生模型），使用：
+     ```text
+     swarm{
+       action: "add",
+       name: "claude-architect",
+       model: "<resolved roles.claude.model>",
+       brief: "<见 references/role-briefs.md 的 claude-architect 模板>"
+     }
+     ```
+   - 若 `roles.claude.provider` 为 `"codex"` 或 `"dsh"`，使用只读沙箱包装脚本并行派发（自动读取 `roles.claude` 的模型、思考档位与 Codex 速度模式）：
+     ```bash
+     codex-worker --role claude --sandbox read-only --session "$TRI_SWARM_SESSION" --task-label "独立架构方案" "$(pwd)" "<见 references/role-briefs.md 的 claude-architect 模板>"
+     ```
    **独立性铁律**：给 `claude-architect` 的 brief 中，**只能放用户的原始需求与客观代码/背景事实**，严禁附带主控自己的方案草稿或倾向。
 3. **核实与合并**：收到独立方案输出后，主控对照真实代码逐条核实双方方案，合并为一份简洁清晰的中文最终方案，明确写出：
    - 双方一致的部分
@@ -81,7 +86,9 @@ tri-swarm-state stage plan --session "$TRI_SWARM_SESSION" --status active --deta
 ```bash
 tri-swarm-state stage design --session "$TRI_SWARM_SESSION" --status active --detail "设计 UI，主控审文案与交互"
 ```
-1. 添加或唤醒 `claude-frontend`（`model: "<resolved roles.claude.model>"`，写入代码时使用 `workspace:"share"`），负责视觉布局、样式、动效与前端组件结构。
+1. 按 `roles.claude.provider` 调度 `claude-frontend` 负责视觉布局、样式、动效与前端组件结构：
+   - 若 `roles.claude.provider == "agy"`：添加或唤醒 `claude-frontend`（`model: "<resolved roles.claude.model>"`，写入代码时使用 `workspace:"share"`）。
+   - 若 `roles.claude.provider` 为 `"codex"` 或 `"dsh"`：调用 `codex-worker --role claude --sandbox workspace-write --session "$TRI_SWARM_SESSION" --task-label "前端设计与实现" <工作目录或worktree> "<前端任务>"`（需要续接改稿时加 `--resume <session_id>`）。
 2. **主控担任文案与交互顾问**：在 `claude-frontend` 产出初版界面与文案后，主控核查该页面「给谁用、帮用户做成什么、文案是否说人话、是否冗余解释、交互路径是否顺畅」，给出具体精简修改意见，由 `claude-frontend` 核实并采纳改稿。
 
 ### 阶段 4：`dev` — 接口定死、前后端并行开发与自测

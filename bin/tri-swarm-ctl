@@ -8,7 +8,12 @@ import json
 import sys
 
 from tri_swarm_common import (
+    VALID_CODEX_SPEEDS,
+    VALID_EFFORTS,
+    VALID_PROVIDERS,
+    VALID_ROLES,
     VALID_TIERS,
+    clear_role_overrides,
     codex_auth_exists,
     discover_codex_binary,
     discover_dsh_binary,
@@ -19,6 +24,8 @@ from tri_swarm_common import (
     resolve_tier_config,
     save_user_config,
     sessions_dir_path,
+    set_codex_speed,
+    set_role_override,
     user_config_path,
 )
 
@@ -32,6 +39,8 @@ def cmd_show(as_json: bool) -> int:
     active_sessions = list_sessions(active_only=True)
     payload = {
         "active_tier": cfg["active_tier"],
+        "codex_speed": resolved.get("codex_speed", cfg.get("codex_speed", "fast")),
+        "role_overrides": resolved.get("role_overrides", {}),
         "label": resolved["label"],
         "short_label": resolved["short_label"],
         "requires_claude_quota": resolved["requires_claude_quota"],
@@ -54,6 +63,7 @@ def cmd_show(as_json: bool) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"Active Tier : {payload['active_tier']} ({payload['label']})")
+        print(f"Codex Speed : {payload['codex_speed']}")
         print(f"Config File : {payload['config_path']}")
         print(f"Sessions Dir: {payload['sessions_dir']} (active={payload['active_session_count']}, total={payload['session_count']})")
         print(f"Codex CLI   : {codex_bin or 'NOT FOUND'}")
@@ -64,7 +74,8 @@ def cmd_show(as_json: bool) -> int:
         print("Roles:")
         for role_name, spec in payload["roles"].items():
             effort = f" reasoning={spec['reasoning_effort']}" if spec.get("reasoning_effort") else ""
-            print(f"  - {role_name:11s}: {spec['provider']:5s} | model={spec['model']}{effort} | ui={spec['ui_brand']} ({spec['display_name']})")
+            speed = f" speed={spec['speed_tier']}" if spec.get("speed_tier") else ""
+            print(f"  - {role_name:11s}: {spec['provider']:5s} | model={spec['model']}{effort}{speed} | ui={spec['ui_brand']} ({spec['display_name']})")
     return 0
 
 
@@ -73,13 +84,54 @@ def cmd_tier_get() -> int:
     return 0
 
 
-def cmd_tier_set(tier: str) -> int:
+def cmd_tier_set(tier: str, keep_overrides: bool = False) -> int:
     if tier not in VALID_TIERS:
         print(f"Error: invalid tier '{tier}'. Allowed: {', '.join(VALID_TIERS)}", file=sys.stderr)
         return 2
-    save_user_config(tier)
+    save_user_config(tier, role_overrides=None if keep_overrides else {})
     resolved = resolve_tier_config(tier)
     print(f"Switched TriSwarm tier to '{tier}' ({resolved['label']}).")
+    return 0
+
+
+def cmd_speed_get() -> int:
+    print(load_user_config()["codex_speed"])
+    return 0
+
+
+def cmd_speed_set(speed: str) -> int:
+    if speed not in VALID_CODEX_SPEEDS:
+        print(f"Error: invalid speed '{speed}'. Allowed: {', '.join(VALID_CODEX_SPEEDS)}", file=sys.stderr)
+        return 2
+    set_codex_speed(speed)
+    print(f"Switched Codex speed tier to '{speed}'.")
+    return 0
+
+
+def cmd_role_set(
+    role: str,
+    provider: str | None,
+    model: str | None,
+    effort: str | None,
+    speed: str | None,
+) -> int:
+    try:
+        set_role_override(role, provider=provider, model=model, reasoning_effort=effort, speed_tier=speed)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    resolved = resolve_tier_config()["roles"][role]
+    print(json.dumps(resolved, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_role_reset(role: str | None) -> int:
+    try:
+        clear_role_overrides(role)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Cleared role overrides ({role or 'all'}).")
     return 0
 
 
@@ -197,6 +249,24 @@ def build_parser() -> argparse.ArgumentParser:
     tier_sub.add_parser("get", help="Print active tier")
     tier_set = tier_sub.add_parser("set", help="Set active tier (max, mid, or low)")
     tier_set.add_argument("value", help="Target tier: max, mid, or low")
+    tier_set.add_argument("--keep-overrides", action="store_true", help="Keep per-role overrides")
+
+    speed_p = sub.add_parser("speed", help="Get or set Codex speed tier (default | fast | ultrafast)")
+    speed_sub = speed_p.add_subparsers(dest="speed_cmd", required=True)
+    speed_sub.add_parser("get", help="Print Codex speed tier")
+    speed_set = speed_sub.add_parser("set", help="Set Codex speed tier (default, fast, or ultrafast)")
+    speed_set.add_argument("value", choices=VALID_CODEX_SPEEDS, help="Target speed tier")
+
+    role_p = sub.add_parser("role", help="Override or reset per-role model/provider/effort/speed")
+    role_sub = role_p.add_subparsers(dest="role_cmd", required=True)
+    role_set = role_sub.add_parser("set", help="Override a role configuration")
+    role_set.add_argument("role", choices=VALID_ROLES, help="Target role")
+    role_set.add_argument("--provider", choices=VALID_PROVIDERS, help="Execution provider")
+    role_set.add_argument("--model", help="Model ID")
+    role_set.add_argument("--effort", choices=VALID_EFFORTS, help="Reasoning effort")
+    role_set.add_argument("--speed", choices=VALID_CODEX_SPEEDS, help="Codex speed tier")
+    role_reset = role_sub.add_parser("reset", help="Reset role overrides to active tier defaults")
+    role_reset.add_argument("role", nargs="?", choices=VALID_ROLES, help="Optional role to reset")
 
     res_p = sub.add_parser("resolve", help="Resolve active tier role configuration")
     res_p.add_argument("role", nargs="?", help="Optional role: coordinator, claude, backend, reviewer")
@@ -221,7 +291,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.tier_cmd == "get":
             return cmd_tier_get()
         if args.tier_cmd == "set":
-            return cmd_tier_set(args.value)
+            return cmd_tier_set(args.value, keep_overrides=args.keep_overrides)
+    if args.command == "speed":
+        if args.speed_cmd == "get":
+            return cmd_speed_get()
+        if args.speed_cmd == "set":
+            return cmd_speed_set(args.value)
+    if args.command == "role":
+        if args.role_cmd == "set":
+            return cmd_role_set(args.role, args.provider, args.model, args.effort, args.speed)
+        if args.role_cmd == "reset":
+            return cmd_role_reset(args.role)
     if args.command == "resolve":
         return cmd_resolve(args.role, args.json)
     if args.command == "codex-bin":

@@ -63,7 +63,7 @@ tri-swarm-state delete <id>     # 删除指定会话
 - `plugin/tri-swarm/`：AGY 插件包（含 `/tri-swarm` Skill 与按会话路由的生命周期遥测 Hooks）
 - `.agents/plugins.json`：在本仓库内打开 AGY 时自动发现 `plugin/tri-swarm`
 - `macos/TriSwarmBar/`：原生 SwiftUI + AppKit 常驻顶栏插件与右上角精简悬浮面板（支持多会话切换与三档显示）
-- `scripts/`：`build-macos.sh`、`install.sh`、`uninstall.sh`、`test.sh`
+- `scripts/`：`build-macos.sh`、`install.sh`、`uninstall.sh`、`setup-local-codesign.sh`（可选本机自签名证书）、`test.sh`
 
 ---
 
@@ -82,6 +82,13 @@ open ~/Applications/TriSwarmBar.app
 ```
 
 > 请确保 `~/.local/bin` 在你的 `PATH` 中，以便主控可直接调用 `tri-swarm-ctl`、`tri-swarm-state`、`codex-worker`、`codex-review`、`dsh-worker`。
+>
+> **可选：固定本地代码签名（避免重编后反复重新授予「辅助功能」权限）**
+> ```bash
+> bash scripts/setup-local-codesign.sh   # 一次性在本机钥匙串生成自签名代码签名证书
+> bash scripts/build-macos.sh && bash scripts/install.sh
+> ```
+> 若钥匙串已有 `Apple Development` / `Developer ID Application` 证书或设置了 `TRI_SWARM_CODESIGN_IDENTITY`，`build-macos.sh` 会自动优先使用；否则自动使用 `TriSwarm Local CodeSign` 或回退到 `--sign -`。
 
 ### 2. 手动切换档位
 
